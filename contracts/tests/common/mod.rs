@@ -1,4 +1,10 @@
+// Each `tests/*.rs` is a separate crate that mounts this module but uses only
+// part of it, so per-crate dead-code analysis would warn about the rest.
 #![allow(dead_code)]
+
+pub mod case;
+pub mod fuzz;
+pub mod unit;
 use simplex::program::ProgramError;
 use simplex::provider::ProviderError;
 use simplex::signer::SignerError;
@@ -9,6 +15,13 @@ use simplex::transaction::{
 };
 
 const CONFIRMATION_ATTEMPTS: usize = 5;
+
+/// The Storm Eye's storage slot 1: the rescue height widened to 32 bytes, big-endian.
+pub fn rescue_slot(rescue_block_number: u32) -> [u8; 32] {
+    let mut slot = [0; 32];
+    slot[28..].copy_from_slice(&rescue_block_number.to_be_bytes());
+    slot
+}
 
 pub fn wait_for_confirmation(receipt: &TxReceipt<'_>) -> Result<(), ProviderError> {
     for attempt in 1..=CONFIRMATION_ATTEMPTS {
