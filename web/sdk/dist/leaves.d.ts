@@ -19,6 +19,9 @@ export type LeafCompiler = {
 export type LeafCompilerSource = string | URL | Response | Promise<Response> | BufferSource | WebAssembly.Module;
 /**
  * Load the leaf compiler. Without a `source` the module shipped beside this
- * file is fetched, or read from disk when the SDK runs from one.
+ * file is fetched, or read from disk when the SDK runs from one. An address
+ * given must be on the page's own origin, HTTPS, or HTTP on loopback, and is
+ * fetched without following redirects: the module decides the leaves the SDK
+ * trusts, so it must come from where the SDK itself does.
  */
 export declare function loadLeafCompiler(source?: LeafCompilerSource): Promise<LeafCompiler>;

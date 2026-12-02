@@ -1,9 +1,7 @@
-import { sha256 } from "@noble/hashes/sha256";
-import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
-
+import { HEX_32, assertSecureUrl } from "./checks.js";
 import type { AccountVerification, TickAuthMethod } from "./index.js";
+import { accountRequest, voucherRequest } from "./leaf-requests.js";
 
-const HEX_32 = /^[0-9a-f]{64}$/i;
 /** WASI errno values: a bad descriptor, and a call the host does not have. */
 const EBADF = 8;
 const ENOSYS = 52;
@@ -44,12 +42,18 @@ export type LeafCompilerSource =
 
 /**
  * Load the leaf compiler. Without a `source` the module shipped beside this
- * file is fetched, or read from disk when the SDK runs from one.
+ * file is fetched, or read from disk when the SDK runs from one. An address
+ * given must be on the page's own origin, HTTPS, or HTTP on loopback, and is
+ * fetched without following redirects: the module decides the leaves the SDK
+ * trusts, so it must come from where the SDK itself does.
  */
 export async function loadLeafCompiler(
-  source: LeafCompilerSource = new URL("./leaves.wasm", import.meta.url),
+  source?: LeafCompilerSource,
 ): Promise<LeafCompiler> {
-  const module = await compile(source);
+  const module = await compile(
+    source ?? new URL("./leaves.wasm", import.meta.url),
+    source === undefined,
+  );
   let memory: WebAssembly.Memory | undefined;
   // What the module printed last: a panic explains itself there.
   let printed = "";
@@ -129,29 +133,39 @@ export async function loadLeafCompiler(
   }
 
   const { exports } = await WebAssembly.instantiate(module, imports);
-  const { leaves_buffer: buffer, leaves_derive: answer } = exports as {
+  const {
+    leaves_buffer: buffer,
+    leaves_capacity: capacityOf,
+    leaves_derive: answer,
+  } = exports as {
     leaves_buffer?: () => number;
+    leaves_capacity?: () => number;
     leaves_derive?: (length: number) => number;
   };
   const linear = exports.memory;
   if (
     !(linear instanceof WebAssembly.Memory) ||
     typeof buffer !== "function" ||
+    typeof capacityOf !== "function" ||
     typeof answer !== "function"
   )
     throw new Error("leaf compiler module does not export its interface");
   memory = linear;
   (exports._initialize as (() => void) | undefined)?.();
+  // The buffer bounds a request and its answer; the module says how far.
+  const capacity = capacityOf();
 
   let broken = false;
   const derive = (request: string): string => {
     if (broken) throw new Error("leaf compiler failed earlier; load a new one");
     const bytes = new TextEncoder().encode(request);
+    if (bytes.length > capacity)
+      throw new Error("request is longer than the leaf compiler's buffer");
     let reply: string;
     try {
       const pointer = buffer();
       new Uint8Array(linear.buffer, pointer, bytes.length).set(bytes);
-      const length = answer(bytes.length);
+      const length = Math.min(answer(bytes.length), capacity);
       // Compiling may have grown the memory, so it is looked up again.
       reply = new TextDecoder().decode(
         new Uint8Array(linear.buffer, pointer, length),
@@ -174,51 +188,11 @@ export async function loadLeafCompiler(
   const accountTapleafHash = (
     stormEyeAssetId: string,
     ownerPublicKey: string,
-  ): string => {
-    assertHex32(stormEyeAssetId, "Storm Eye asset ID");
-    assertHex32(ownerPublicKey, "owner public key");
-    return derive(
-      `account ${stormEyeAssetId.toLowerCase()} ${ownerPublicKey.toLowerCase()}`,
-    );
-  };
+  ): string => derive(accountRequest(stormEyeAssetId, ownerPublicKey));
   const voucherTapleafHash = (
     stormEyeAssetId: string,
     authMethod: TickAuthMethod,
-  ): string => {
-    assertHex32(stormEyeAssetId, "Storm Eye asset ID");
-    const data = authMethod?.auth_data;
-    let method: string;
-    let argument: string;
-    if (authMethod?.kind === "scriptPubKey-auth") {
-      if (
-        typeof data !== "string" ||
-        data.length === 0 ||
-        data.length % 2 !== 0 ||
-        !/^[0-9a-f]+$/i.test(data)
-      )
-        throw new Error("authentication scriptPubKey must be hex");
-      // The covenant commits to the script's hash, as the node computes it.
-      method = "script";
-      argument = bytesToHex(sha256(hexToBytes(data)));
-    } else if (
-      authMethod?.kind === "signature-auth" ||
-      authMethod?.kind === "asset-id-auth"
-    ) {
-      assertHex32(data, `${authMethod.kind} auth data`);
-      if (authMethod.kind === "signature-auth") {
-        method = "signature";
-        argument = data.toLowerCase();
-      } else {
-        // The node puts these bytes into the covenant as they come, while the
-        // compiler reads an asset ID the way Elements prints it: reversed.
-        method = "asset";
-        argument = bytesToHex(hexToBytes(data).reverse());
-      }
-    } else throw new Error("unknown authentication method");
-    return derive(
-      `voucher ${stormEyeAssetId.toLowerCase()} ${method} ${argument}`,
-    );
-  };
+  ): string => derive(voucherRequest(stormEyeAssetId, authMethod));
 
   return {
     accountTapleafHash,
@@ -241,19 +215,28 @@ export async function loadLeafCompiler(
 
 async function compile(
   source: LeafCompilerSource,
+  shipped: boolean,
 ): Promise<WebAssembly.Module> {
   if (source instanceof WebAssembly.Module) return source;
   let loaded: Response | BufferSource | string | URL = await source;
   if (typeof loaded === "string" || loaded instanceof URL) {
-    const address = String(loaded);
-    if (address.startsWith("file:")) {
+    // A path is read against the page, as `fetch` would read it.
+    const page = (globalThis as { location?: { href: string } }).location;
+    const address = new URL(String(loaded), page?.href);
+    if (address.protocol === "file:") {
       // Outside a browser the module sits on disk beside this file.
       const files = "node:fs/promises";
       const { readFile } = (await import(
         /* webpackIgnore: true */ /* @vite-ignore */ files
       )) as { readFile(path: URL): Promise<Uint8Array<ArrayBuffer>> };
-      loaded = await readFile(new URL(address));
-    } else loaded = await fetch(loaded);
+      loaded = await readFile(address);
+    } else {
+      // The module shipped beside the SDK is as trusted as the SDK, and so is
+      // one on the page's own origin; anything else must be HTTPS.
+      if (!shipped && address.origin !== (page && new URL(page.href).origin))
+        assertSecureUrl(address.href, "leaf compiler module URL");
+      loaded = await fetch(address, { redirect: "error" });
+    }
   }
   if (loaded instanceof Response) {
     if (!loaded.ok)
@@ -261,9 +244,4 @@ async function compile(
     loaded = await loaded.arrayBuffer();
   }
   return WebAssembly.compile(loaded);
-}
-
-function assertHex32(value: unknown, name: string): asserts value is string {
-  if (typeof value !== "string" || !HEX_32.test(value))
-    throw new Error(`${name} must be 32-byte hex`);
 }

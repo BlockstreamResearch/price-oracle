@@ -7,6 +7,9 @@ on:
   push:
     paths:
       - "web/sdk/leaves/**"
+      - "web/sdk/src/leaves.ts"
+      - "web/sdk/src/leaf-requests.ts"
+      - "web/sdk/test/leaves.test.ts"
       - "contracts/simf/**"
       - "Cargo.lock"
       - ".github/workflows/web-sdk-leaves.yml"
@@ -46,6 +49,19 @@ jobs:
       # The pinned image, the nodes' compiler crates, release profile.
       - name: Build the module
         run: web/sdk/leaves/build.sh
+
+      # The SDK's tests that load the module, against the leaves pinned from
+      # the contracts crate and the node, run only once it is built.
+      - name: Install pinned Bun
+        uses: oven-sh/setup-bun@v2
+        with:
+          bun-version: 1.4.2
+
+      - name: Test the SDK with the module
+        working-directory: web/sdk
+        run: |
+          bun install --frozen-lockfile
+          bun run check
 
       - name: Record its checksum
         run: |

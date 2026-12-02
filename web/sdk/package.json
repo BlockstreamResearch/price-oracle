@@ -19,7 +19,8 @@
     "build": "tsc -p tsconfig.json",
     "build:leaves": "leaves/build.sh",
     "test": "bun test",
-    "check": "bun run build && bun test"
+    "check": "bun run build && bun test",
+    "prepack": "test -f dist/leaves.wasm || (echo 'dist/leaves.wasm is missing: run bun run build:leaves first' >&2; exit 1)"
   },
   "dependencies": {
     "@noble/curves": "^1.9.7",

@@ -78,18 +78,31 @@ import `@price-oracle/sdk/leaves.wasm` as an asset and pass its URL, a
 `Response`, or the bytes. A page with a Content Security Policy has to allow
 WebAssembly (`'wasm-unsafe-eval'`).
 
+The module decides the leaves every later check trusts, so an address passed
+to `loadLeafCompiler` must be on the page's own origin, HTTPS, or HTTP on
+loopback, and it is fetched without following redirects. A module from
+anywhere else is as good as a coordinator choosing the Account address.
+
 The compiler replaces the local Rust build, not the judgement behind it: the
 leaves are those of the contract version built into this SDK, and the Storm Eye
 asset ID given to it is still a trust anchor to obtain independently.
 
 The module is a build product and is not kept in the repository.
-`bun run build:leaves` builds `dist/leaves.wasm` in a container from the
-workspace's contracts and its locked compiler version. Build it before using
-this entry point from a checkout or packing the SDK, and again whenever a
-contract or the compiler changes. `cargo test` in `leaves` holds every leaf
-against the one the `contracts` crate compiles, and `bun test` holds the built
-module against leaves pinned from Rust, skipping those tests while the module
-is not built.
+`bun run build:leaves` builds `dist/leaves.wasm` in a container pinned by
+digest, from the workspace's contracts and the compiler crates the nodes lock,
+and fails if it resolved any others; it writes the module's SHA-256 beside it.
+Build it before using this entry point from a checkout, and again whenever a
+contract or the compiler changes; packing the SDK without it fails. CI builds
+the module the same way whenever its sources change, tests it, and keeps it
+with its checksum as a workflow artifact. Nothing checks yet which module a
+package carries: before publishing, put the CI build in `dist/` and compare
+its SHA-256 with the one CI recorded.
+
+`cargo test` in `leaves` holds every leaf against the one the `contracts`
+crate compiles, and pins the leaves the node issues under. `bun test` checks
+the request each leaf is compiled from without the module, and holds the built
+module against the same pinned leaves, skipping those tests while it is not
+built.
 
 ## Chain Access
 
@@ -244,9 +257,9 @@ and its x-only account key. Its canonical message binds both keys, fee
 outpoints, and complete request kinds/payloads.
 
 `createTickSpendPlan` validates the cross-covenant layout required when a
-prediction position consumes a Tick. Program and witness
-assembly remains in Rust/Simplex because reproducing consensus-critical
-Simplicity compilation in browser JavaScript is unsafe.
+prediction position consumes a Tick. Program and witness assembly remains in
+Rust/Simplex. The leaf compiler above runs the nodes' own SimplicityHL
+compiler; nothing in the SDK reimplements Simplicity compilation in JavaScript.
 
 ## Account Verification
 
@@ -267,8 +280,8 @@ and the intended owner's x-only key. Obtain `tickTapleafHash` from
 `Voucher::get_tapleaf_hash()` with the same Storm Eye asset and the intended
 signature or script authentication method. Use the matching reviewed contract
 version. These leaves are specific to their arguments: recompile for a new
-owner, Storm Eye asset or Tick authentication method. The SDK does not itself
-compile Simplicity or prove that supplied trust anchors were derived correctly.
+owner, Storm Eye asset or Tick authentication method. The SDK does not prove
+that supplied trust anchors were derived correctly.
 
 `deriveAccount(verification)` is also exported for offline derivation using
 those same independent anchors. A wrong or missing verification context fails

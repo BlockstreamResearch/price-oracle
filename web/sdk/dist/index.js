@@ -2,12 +2,12 @@ import { schnorr, secp256k1 } from "@noble/curves/secp256k1";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { bech32m } from "@scure/base";
+import { HEX_32, assertHex, assertSecureUrl, validateAuthMethod, } from "./checks.js";
 const REQUEST_TAG = "OracleNetworkV1/NetworkUserRequests";
 export const WALLET_REQUEST_SIGNATURE_SCHEME = "bitcoin-signed-message-ecdsa-v1";
 const PRICE_TAG = "OracleNetworkV1/Price";
 const PRICE_VALIDITY_SECONDS = 300n;
 const MAX_STORM_TREE_DEPTH = 17;
-const HEX_32 = /^[0-9a-f]{64}$/i;
 const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/i;
 const UNSPENDABLE_INTERNAL_KEY = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 const NETWORKS = ["liquidv1", "liquidtestnet", "elementsregtest"];
@@ -994,15 +994,6 @@ function sleep(milliseconds, signal) {
         signal?.addEventListener("abort", abort, { once: true });
     });
 }
-function validateAuthMethod(method) {
-    if (method.kind === "scriptPubKey-auth") {
-        assertHex(method.auth_data, "authentication scriptPubKey");
-        return;
-    }
-    if (!HEX_32.test(method.auth_data)) {
-        throw new Error(`${method.kind} auth data must be 32-byte hex`);
-    }
-}
 function assertPrivateKey(privateKey) {
     if (!HEX_32.test(privateKey)) {
         throw new Error("private key must be 32-byte hex");
@@ -1021,12 +1012,6 @@ function assertOutpoint(txid, vout) {
         vout < 0 ||
         vout > 0xffffffff)
         throw new Error("outpoint must be a 32-byte hex txid and an output index");
-}
-function assertSecureUrl(value, name) {
-    const url = new URL(value);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
-        throw new Error(`${name} must use HTTPS (HTTP is loopback-only)`);
 }
 function oracleErrorCode(status, message) {
     if (status === 503)
@@ -1052,12 +1037,5 @@ function parseJson(text) {
     }
     catch {
         return undefined;
-    }
-}
-function assertHex(value, name) {
-    if (value.length === 0 ||
-        value.length % 2 !== 0 ||
-        !/^[0-9a-f]+$/i.test(value)) {
-        throw new Error(`${name} must be hex`);
     }
 }

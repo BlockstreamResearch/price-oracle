@@ -2,6 +2,7 @@ import { describe, expect, test } from "bun:test";
 import { existsSync, readFileSync } from "node:fs";
 
 import { deriveAccount, publicKeyFromPrivateKey } from "../src";
+import { accountRequest, voucherRequest } from "../src/leaf-requests";
 import { loadLeafCompiler } from "../src/leaves";
 
 /** Built by `leaves/build.sh`; a build product the repository does not keep. */
@@ -24,6 +25,152 @@ const CONTEXT = {
   tickAssetId: "02".repeat(32),
   verifierAssetId: "04".repeat(32),
 };
+
+/** A WebAssembly module from its sections, for the host's own checks. */
+function wasm(...sections: [number, number[]][]): Uint8Array {
+  const bytes = [0x00, 0x61, 0x73, 0x6d, 0x01, 0x00, 0x00, 0x00];
+  for (const [id, body] of sections) bytes.push(id, body.length, ...body);
+  return new Uint8Array(bytes);
+}
+const name = (text: string) => [text.length, ...new TextEncoder().encode(text)];
+/** Exports the interface with a `capacity`-byte buffer; every request traps. */
+const trapping = (capacity: number) =>
+  wasm(
+    [1, [2, 0x60, 0, 1, 0x7f, 0x60, 1, 0x7f, 1, 0x7f]],
+    [3, [3, 0, 0, 1]],
+    [5, [1, 0, 1]],
+    [
+      7,
+      [
+        4,
+        ...[...name("memory"), 2, 0],
+        ...[...name("leaves_buffer"), 0, 0],
+        ...[...name("leaves_capacity"), 0, 1],
+        ...[...name("leaves_derive"), 0, 2],
+      ],
+    ],
+    [
+      10,
+      [
+        3,
+        ...[4, 0, 0x41, 0, 0x0b],
+        // i32.const `capacity`, as a two-byte LEB128.
+        ...[5, 0, 0x41, 0x80 | (capacity & 0x7f), capacity >> 7, 0x0b],
+        ...[3, 0, 0x00, 0x0b],
+      ],
+    ],
+  );
+
+describe("leaf requests", () => {
+  test("names each leaf as the compiler reads it", () => {
+    const storm =
+      "101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f";
+    const data =
+      "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
+
+    expect(accountRequest(storm.toUpperCase(), OWNER.toUpperCase())).toBe(
+      `account ${storm} ${OWNER}`,
+    );
+    expect(
+      voucherRequest(storm, { kind: "signature-auth", auth_data: data }),
+    ).toBe(`voucher ${storm} signature ${data}`);
+    // The asset ID the node takes as it comes goes to the compiler reversed.
+    for (const auth_data of [data, data.toUpperCase()])
+      expect(voucherRequest(storm, { kind: "asset-id-auth", auth_data })).toBe(
+        `voucher ${storm} asset ${data.match(/../g)!.reverse().join("")}`,
+      );
+    // A wallet script is committed to by its SHA-256.
+    expect(
+      voucherRequest(storm, {
+        kind: "scriptPubKey-auth",
+        auth_data: SCRIPT.toUpperCase(),
+      }),
+    ).toBe(
+      `voucher ${storm} script d737b8b837fbe9ea82598a36460a6c2820587fe94c1f2dfbd6a5252557faa163`,
+    );
+  });
+
+  test("refuses what a Tick request could not name", () => {
+    for (const [stormEye, owner] of [
+      ["01", OWNER],
+      [STORM_EYE, "not-hex"],
+      [STORM_EYE, `${OWNER}00`],
+    ] as const)
+      expect(() => accountRequest(stormEye, owner)).toThrow("32-byte hex");
+    for (const [authMethod, message] of [
+      [{ kind: "signature-auth", auth_data: "01" }, "32-byte hex"],
+      [{ kind: "asset-id-auth", auth_data: SCRIPT }, "32-byte hex"],
+      [{ kind: "scriptPubKey-auth", auth_data: "" }, "must be hex"],
+      [{ kind: "scriptPubKey-auth", auth_data: "xyz" }, "must be hex"],
+      [{ kind: "signature-auth", auth_data: 7 }, "must be hex"],
+      [{ kind: "password-auth", auth_data: OWNER }, "unknown authentication"],
+    ] as const)
+      expect(() => voucherRequest(STORM_EYE, authMethod as never)).toThrow(
+        message,
+      );
+    expect(() =>
+      voucherRequest("01", { kind: "signature-auth", auth_data: OWNER }),
+    ).toThrow("32-byte hex");
+  });
+});
+
+describe("leaf compiler host", () => {
+  test("refuses a module that imports or exports anything else", async () => {
+    await expect(
+      loadLeafCompiler(
+        wasm(
+          [1, [1, 0x60, 0, 0]],
+          [2, [1, ...name("env"), ...name("f"), 0, 0]],
+        ),
+      ),
+    ).rejects.toThrow("unexpected import env.f");
+    await expect(loadLeafCompiler(wasm())).rejects.toThrow(
+      "does not export its interface",
+    );
+  });
+
+  test("keeps requests within the buffer and never reuses a module that trapped", async () => {
+    const small = await loadLeafCompiler(trapping(16));
+    for (let attempt = 0; attempt < 2; attempt++)
+      expect(() => small.accountTapleafHash(STORM_EYE, OWNER)).toThrow(
+        "longer than the leaf compiler's buffer",
+      );
+
+    const leaves = await loadLeafCompiler(trapping(512));
+    expect(() => leaves.accountTapleafHash(STORM_EYE, OWNER)).toThrow(
+      "leaf compiler failed",
+    );
+    expect(() => leaves.accountTapleafHash(STORM_EYE, OWNER)).toThrow(
+      "failed earlier",
+    );
+  });
+
+  test("fetches a module it is pointed at only over HTTPS, or HTTP on loopback, and not through redirects", async () => {
+    for (const address of [
+      "http://example.test/leaves.wasm",
+      new URL("http://example.test/leaves.wasm"),
+    ])
+      await expect(loadLeafCompiler(address)).rejects.toThrow("HTTPS");
+
+    const server = Bun.serve({
+      hostname: "127.0.0.1",
+      port: 0,
+      fetch: (request) =>
+        new URL(request.url).pathname === "/moved"
+          ? Response.redirect(new URL("/leaves.wasm", request.url).href, 302)
+          : new Response(trapping(512), {
+              headers: { "content-type": "application/wasm" },
+            }),
+    });
+    try {
+      const base = `http://127.0.0.1:${server.port}`;
+      expect(await loadLeafCompiler(`${base}/leaves.wasm`)).toBeDefined();
+      await expect(loadLeafCompiler(`${base}/moved`)).rejects.toThrow();
+    } finally {
+      server.stop(true);
+    }
+  });
+});
 
 // Without the built module there is nothing to hold against the pinned leaves.
 describe.skipIf(!existsSync(MODULE))("leaf compiler", () => {
@@ -146,28 +293,26 @@ describe.skipIf(!existsSync(MODULE))("leaf compiler", () => {
     await expect(loadLeafCompiler(new Uint8Array(8))).rejects.toThrow();
   });
 
-  test("refuses arguments it cannot compile for", async () => {
+  test("loads the module shipped beside the built entry point by default", async () => {
+    // As the README calls it: the module next to `dist/leaves.js`.
+    const shipped = (await import("../dist/leaves.js")) as {
+      loadLeafCompiler: typeof loadLeafCompiler;
+    };
+    expect(
+      (await shipped.loadLeafCompiler()).accountTapleafHash(STORM_EYE, OWNER),
+    ).toBe(ACCOUNT_LEAF);
+  });
+
+  test("refuses arguments it cannot compile for, and stays usable", async () => {
     const leaves = await loadLeafCompiler(MODULE);
 
-    for (const [stormEye, owner] of [
-      ["01", OWNER],
-      [STORM_EYE, "not-hex"],
-      [STORM_EYE, `${OWNER}00`],
-    ] as const)
-      expect(() => leaves.accountTapleafHash(stormEye, owner)).toThrow(
-        "32-byte hex",
-      );
-    for (const authMethod of [
-      { kind: "signature-auth", auth_data: "01" },
-      { kind: "asset-id-auth", auth_data: SCRIPT },
-      { kind: "scriptPubKey-auth", auth_data: "" },
-      { kind: "scriptPubKey-auth", auth_data: "xyz" },
-      { kind: "password-auth", auth_data: OWNER },
-    ])
-      expect(() =>
-        leaves.voucherTapleafHash(STORM_EYE, authMethod as never),
-      ).toThrow();
-    // The compiler is still usable after refusing.
+    expect(() => leaves.accountTapleafHash("01", OWNER)).toThrow("32-byte hex");
+    expect(() =>
+      leaves.voucherTapleafHash(STORM_EYE, {
+        kind: "signature-auth",
+        auth_data: "01",
+      }),
+    ).toThrow("32-byte hex");
     expect(leaves.accountTapleafHash(STORM_EYE, OWNER)).toBe(ACCOUNT_LEAF);
   });
 });
