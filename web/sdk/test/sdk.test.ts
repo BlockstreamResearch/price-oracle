@@ -1626,8 +1626,25 @@ describe("Price Oracle SDK", () => {
     expect(estimateRequestFee(policy, paired)).toEqual(
       estimateRequestFee(policy, 2),
     );
+    // A full batch is accepted, one more is not.
+    expect(estimateRequestFee(policy, 100)).toEqual({
+      required: 170300,
+      charged: 100300,
+    });
     for (const count of [0, 101, 1.5, Number.NaN])
       expect(() => estimateRequestFee(policy, count)).toThrow("1 to 100");
+    // A policy whose fees overflow exact arithmetic gives no estimate.
+    expect(() =>
+      estimateRequestFee(
+        { ...policy, tick_burn_reserve_sats: Number.MAX_SAFE_INTEGER },
+        2,
+      ),
+    ).toThrow("fee policy");
+    // Nor one with a negative or fractional fee, whatever the total.
+    for (const operational_fee_sats of [-100, 0.5, Number.NaN])
+      expect(() =>
+        estimateRequestFee({ ...policy, operational_fee_sats }, 1),
+      ).toThrow("fee policy");
   });
 
   test("says what a request still pending at the timeout waits for", async () => {
@@ -1651,9 +1668,14 @@ describe("Price Oracle SDK", () => {
       }),
     ).rejects.toThrow("still pending after 5 ms, waiting for a rate of feed 9");
     expect(seen[0]).toBe(4);
-    await expect(
-      client({ reason: "round", blocks: 1 }).waitForTickRequest(hash, options),
-    ).rejects.toThrow(/still pending after 5 ms$/);
+    // Waiting for a round names no feed, even when the request has one.
+    for (const waiting of [
+      { reason: "round", blocks: 1 },
+      { reason: "round", price_feed_id: 9, blocks: 1, fails_after_blocks: 10 },
+    ])
+      await expect(
+        client(waiting).waitForTickRequest(hash, options),
+      ).rejects.toThrow(/still pending after 5 ms$/);
   });
 
   test("hands on the reason an Elements node gives for a failed call", async () => {

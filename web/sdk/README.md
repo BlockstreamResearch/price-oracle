@@ -37,6 +37,9 @@ const request = createTickRequest(
 );
 // What the fee UTXOs have to hold before the request is worth sending.
 const { required } = estimateRequestFee(await oracle.getPolicy(), request);
+const held = feeUtxos.reduce((total, { amountSats }) => total + amountSats, 0);
+if (held < required)
+  throw new Error(`the fee UTXOs hold ${held} sats, less than ${required}`);
 const { request_hash } = await oracle.submitTickRequest(request);
 
 const status = await oracle.waitForTickRequest(request_hash);
@@ -141,9 +144,11 @@ for an unspent output be cached, and a spend must not read as unspent.
 the fee and the burn reserve of each request, the fee of the issuance
 transaction, the confirmations a fee UTXO needs, the confirmations after which
 a batch reads `executed`, the blocks after which an unspent Tick is burned, and
-the blocks a priced request waits for a rate. The fees and the Tick lifetime
-are shared by every member, since each signer validates a round against its
-own; the rest is the configuration of the node that answers. A node built
+the blocks a priced request waits for a rate. All of these are the same on
+every member of the network but one: the fees and the Tick lifetime because
+each signer validates a round against its own, the fee UTXO confirmations and
+the wait for a rate because they are fixed in the node itself. Only
+`finality_confirmations` is the answering node's own configuration. A node built
 before `GET /users/policy` existed answers it with `not_found`.
 
 `estimateRequestFee(policy, request)` applies the coordinator's own rule to a

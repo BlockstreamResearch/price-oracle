@@ -58,6 +58,7 @@ export type OraclePolicy = {
     tick_burn_reserve_sats: number;
     /** Charged once for the transaction issuing a batch. */
     issuance_transaction_fee_sats: number;
+    /** Confirmations a fee UTXO needs before a request may spend it. */
     min_fee_utxo_confirmations: number;
     /** Confirmations after which an included batch reads `executed`. */
     finality_confirmations: number;
@@ -142,11 +143,17 @@ export type TickRequestStatus = {
     payload: string | null;
     /** What a `pending` request waits for; absent in every other status. */
     waiting?: {
-        /**
-         * `price` while the coordinator holds no rate to issue the named feed at,
-         * `round` once only the next issuance round is awaited.
-         */
-        reason: "round" | "price";
+        /** The coordinator holds no rate to issue the named feed at. */
+        reason: "price";
+        price_feed_id: number;
+        /** Blocks since the request was queued. */
+        blocks: number;
+        /** The request fails once it has waited more blocks than this. */
+        fails_after_blocks: number;
+    } | {
+        /** Only the next issuance round is awaited. */
+        reason: "round";
+        /** The feed a priced request names; absent for a plain one. */
         price_feed_id?: number;
         /** Blocks since the request was queued. */
         blocks: number;
