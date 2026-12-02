@@ -10,7 +10,8 @@ set -Eeuo pipefail
 
 script_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 repo_dir="$(cd -- "${script_dir}/../../.." && pwd)"
-image="${LEAVES_BUILD_IMAGE:-rust:1.97.1-trixie}"
+# The image is pinned by digest, so a moved tag cannot change the toolchain.
+image="${LEAVES_BUILD_IMAGE:-rust:1.97.1-trixie@sha256:b1b3c9c0d921d7fa0a6d1f9ec7e4eab87f8c8ec97644c3d791450f131dec813f}"
 
 for contract in account voucher; do
     source="${repo_dir}/contracts/src/artifacts/simf/${contract}.simf"
@@ -26,6 +27,7 @@ cp "${repo_dir}/Cargo.lock" "${script_dir}/Cargo.lock"
 mkdir -p "${script_dir}/target/registry"
 
 docker run --rm \
+    --env "LEAVES_BUILD_JOBS=${LEAVES_BUILD_JOBS:-4}" \
     --volume "${repo_dir}:/src" \
     --volume "${script_dir}/target/registry:/usr/local/cargo/registry" \
     --workdir /src/web/sdk/leaves \
@@ -35,10 +37,15 @@ docker run --rm \
         rustup target add wasm32-wasip1 >/dev/null
         export CC_wasm32_wasip1=clang AR_wasm32_wasip1=llvm-ar
         export CFLAGS_wasm32_wasip1="-isystem /usr/include/wasm32-wasi"
-        cargo build --jobs "${LEAVES_BUILD_JOBS:-4}" --release --target wasm32-wasip1
+        cargo build --jobs "${LEAVES_BUILD_JOBS}" --release --target wasm32-wasip1
     '
+
+# The build resolved its own lock; it must still be the nodes' compiler.
+"${script_dir}/check-lock.sh"
 
 mkdir -p "${script_dir}/../dist"
 cp "${script_dir}/target/wasm32-wasip1/release/price_oracle_leaves.wasm" \
     "${script_dir}/../dist/leaves.wasm"
 ls -l "${script_dir}/../dist/leaves.wasm"
+# What a published module is checked against.
+(cd "${script_dir}/../dist" && shasum -a 256 leaves.wasm | tee leaves.wasm.sha256)

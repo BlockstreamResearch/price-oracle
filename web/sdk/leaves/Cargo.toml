@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 # tooling, which does not build for WebAssembly. The tests hold every leaf
 # against the one that crate compiles.
 [dependencies]
-simplicityhl = { version = "0.8.0", features = ["serde"] }
+simplicityhl = { version = "=0.8.0", features = ["serde"] }
 hex = "0.4.3"
 
 [dev-dependencies]

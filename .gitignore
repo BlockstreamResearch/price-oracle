@@ -13,6 +13,7 @@ contracts/src/artifacts
 # Written by web/sdk/leaves/build.sh: the lock it copies and the module it builds
 web/sdk/leaves/Cargo.lock
 web/sdk/dist/leaves.wasm
+web/sdk/dist/leaves.wasm.sha256
 
 node_modules/
 .vite/

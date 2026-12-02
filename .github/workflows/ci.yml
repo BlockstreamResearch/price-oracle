@@ -63,6 +63,7 @@ jobs:
           cp Cargo.lock web/sdk/leaves/Cargo.lock
           cargo fmt --manifest-path web/sdk/leaves/Cargo.toml --check
           cargo clippy --manifest-path web/sdk/leaves/Cargo.toml --target-dir target --all-targets -- -D warnings
+          web/sdk/leaves/check-lock.sh
           cargo test --manifest-path web/sdk/leaves/Cargo.toml --target-dir target
 
   prometheus:

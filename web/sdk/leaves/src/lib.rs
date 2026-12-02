@@ -10,7 +10,8 @@
 //! voucher <storm eye asset id> asset <asset id>
 //! ```
 //!
-//! The answer is `ok <32-byte hex leaf>` or `error <reason>`.
+//! The answer is `ok <32-byte hex leaf>` or `error <reason>`. The buffer holds
+//! `leaves_capacity()` bytes, which bounds both the request and the answer.
 
 use std::cell::UnsafeCell;
 use std::collections::HashMap;
@@ -49,6 +50,12 @@ struct Buffer(UnsafeCell<[u8; CAPACITY]>);
 unsafe impl Sync for Buffer {}
 
 static BUFFER: Buffer = Buffer(UnsafeCell::new([0; CAPACITY]));
+
+/// How many bytes the buffer holds.
+#[unsafe(no_mangle)]
+pub extern "C" fn leaves_capacity() -> usize {
+    CAPACITY
+}
 
 /// Where the caller writes a request and reads its answer.
 #[unsafe(no_mangle)]
@@ -173,7 +180,7 @@ fn bytes(encoded: &str) -> Result<[u8; 32], String> {
 #[cfg(test)]
 mod tests {
     use contracts::artifacts::account::{AccountProgram, derived_account::AccountArguments};
-    use contracts::artifacts::voucher::VoucherProgram;
+    use contracts::artifacts::voucher::{VoucherProgram, derived_voucher::VoucherArguments};
     use contracts::voucher::{Voucher, VoucherAuthMethod, VoucherParameters};
     use simplex::provider::SimplicityNetwork;
 
@@ -276,18 +283,107 @@ mod tests {
         assert!(derive(&format!("voucher {STORM_EYE} password {OWNER}")).is_err());
     }
 
+    /// Writes `request` and reads the answer the way the JavaScript host does,
+    /// through the raw buffer, holding no reference across the call.
+    fn ask(request: &[u8], length: usize) -> String {
+        // SAFETY: this is the only test touching the buffer, and no reference
+        // into it outlives this function.
+        unsafe {
+            std::ptr::copy_nonoverlapping(request.as_ptr(), leaves_buffer(), request.len());
+            let answer = leaves_derive(length);
+            let answer = std::slice::from_raw_parts(leaves_buffer(), answer);
+            String::from_utf8(answer.to_vec()).unwrap()
+        }
+    }
+
     #[test]
     fn answers_through_the_buffer() {
+        assert_eq!(leaves_capacity(), CAPACITY);
         let request = format!("account {STORM_EYE} {OWNER}");
         let expected = format!("ok {}", hex::encode(derive(&request).unwrap()));
-        // SAFETY: this is the only test touching the buffer.
-        let buffer = unsafe { std::slice::from_raw_parts_mut(leaves_buffer(), CAPACITY) };
-        buffer[..request.len()].copy_from_slice(request.as_bytes());
-        let length = leaves_derive(request.len());
-        assert_eq!(&buffer[..length], expected.as_bytes());
+        assert_eq!(ask(request.as_bytes(), request.len()), expected);
 
-        buffer[..7].copy_from_slice(b"nothing");
-        let length = leaves_derive(7);
-        assert_eq!(&buffer[..length], b"error unknown request");
+        assert_eq!(ask(b"nothing", 7), "error unknown request");
+        assert_eq!(
+            ask(b"", CAPACITY + 1),
+            "error request is longer than the buffer"
+        );
+        assert!(ask(&[0xff], 1).starts_with("error "));
+        // The module still answers after refusing.
+        assert_eq!(ask(request.as_bytes(), request.len()), expected);
+    }
+
+    #[test]
+    fn pins_the_leaves_the_sdk_tests_expect() {
+        // The values `web/sdk/test/leaves.test.ts` pins for the built module.
+        let storm_eye = "01".repeat(32);
+        let owner = "505f234a81fe3af88625ebda259dbaec44c72b181e2f64735f8b8ec8d7cf7377";
+        // SHA-256 of the script 0014 5555…55.
+        let script_hash = "d737b8b837fbe9ea82598a36460a6c2820587fe94c1f2dfbd6a5252557faa163";
+        for (request, leaf) in [
+            (
+                format!("account {storm_eye} {owner}"),
+                "d1754012c445c3df09b0d1bec1d6fb3addd9678ccc11e3a2833b5bb6b73a7119",
+            ),
+            (
+                format!("voucher {storm_eye} signature {owner}"),
+                "c94377a3c786b6aefba98ca7e7c2e6ca6a9a4d6ddbdbf20a17fbc32f846be9a4",
+            ),
+            (
+                format!("voucher {storm_eye} script {script_hash}"),
+                "88367e67f5f27e1aa2e906627cc1b57777489d93c7f48554065602d275c1391a",
+            ),
+        ] {
+            assert_eq!(hex::encode(derive(&request).unwrap()), leaf, "{request}");
+        }
+    }
+
+    #[test]
+    fn compiles_the_voucher_leaves_the_node_issues_under() {
+        // As the node's `voucher_arguments` builds them: the Storm Eye asset
+        // ID and `auth_data` go into the covenant as raw bytes.
+        let storm_eye: [u8; 32] = std::array::from_fn(|index| 0x10 + index as u8);
+        let data: [u8; 32] = std::array::from_fn(|index| 0x01 + index as u8);
+        let node_leaf = |auth_method: u32| {
+            let mut arguments = VoucherArguments {
+                storm_eye_asset_id: storm_eye,
+                auth_method,
+                auth_asset_id: [0; 32],
+                auth_script_hash: [0; 32],
+                auth_pubkey: [0; 32],
+            };
+            match auth_method {
+                0 => arguments.auth_asset_id = data,
+                _ => arguments.auth_pubkey = data,
+            }
+            hex::encode(VoucherProgram::new(&arguments).get_tapleaf_hash())
+        };
+        // The leaves `web/sdk/test/leaves.test.ts` pins for these bytes.
+        let signature = "ec92a4386a1d5fd7c1e41d5ecd7de82bc3742e531342330a3fe6914a677fc90a";
+        let asset = "6125864e162e258d7785f830aca4b130e144210193823cc2365e0c203ad49850";
+        assert_eq!(node_leaf(2), signature);
+        assert_eq!(node_leaf(0), asset);
+
+        // A request names asset IDs as they are printed: byte-reversed.
+        let printed = |bytes: [u8; 32]| {
+            let mut reversed = bytes;
+            reversed.reverse();
+            hex::encode(reversed)
+        };
+        let storm_eye = printed(storm_eye);
+        assert_eq!(
+            hex::encode(
+                derive(&format!(
+                    "voucher {storm_eye} signature {}",
+                    hex::encode(data)
+                ))
+                .unwrap()
+            ),
+            signature
+        );
+        assert_eq!(
+            hex::encode(derive(&format!("voucher {storm_eye} asset {}", printed(data))).unwrap()),
+            asset
+        );
     }
 }
