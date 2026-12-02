@@ -301,6 +301,13 @@ const pair = await verifyExecutedTickWithPrice(status, {
 }, chain);
 ```
 
+The same leaf is passed for both outputs on purpose. One batch orders the Tick
+and the Verifier under one authentication method, so both commit to the same
+voucher leaf and differ only in their internal key: the signing branch for the
+Verifier, the unspendable key for the Tick. The locally compiled voucher leaf
+for the batch's method is therefore both `verifierTapleafHash` and
+`tickTapleafHash`.
+
 It takes no `now`: the contract holds the rate against the Tick's time, not
 against a clock, so a pair that passes stays spendable together until the Tick
 expires. It returns the `IssuedTick`, the Verifier's output index, the signed
