@@ -155,15 +155,19 @@ describe("Price Oracle SDK", () => {
         VERIFICATION,
       ),
     ).toThrow();
-    expect(() =>
-      parseExecutedSignedPrice(
-        {
-          status: "executed",
-          payload: JSON.stringify({ txid: "ab".repeat(32), results: [] }),
-        },
-        VERIFICATION,
-      ),
-    ).toThrow();
+    const verifier = JSON.parse(payload).results[0];
+    for (const [txid, results, message] of [
+      ["ab".repeat(32), [], "exactly one issued Verifier"],
+      ["ab".repeat(32), [verifier, verifier], "exactly one issued Verifier"],
+      ["ab".repeat(32), [{ ...verifier, vout: 1.5 }], "Verifier output index"],
+      ["not-hex", [verifier], "invalid issuance result"],
+    ] as const)
+      expect(() =>
+        parseExecutedSignedPrice(
+          { status: "executed", payload: JSON.stringify({ txid, results }) },
+          VERIFICATION,
+        ),
+      ).toThrow(message);
     expect(() =>
       parseExecutedSignedPrice(
         { status: "executed", payload },
@@ -927,6 +931,18 @@ describe("Price Oracle SDK", () => {
       }),
     ).rejects.toThrow("still pending");
 
+    // A limit shorter than the interval is waited out, not given up at once.
+    const started = Date.now();
+    await expect(
+      client([pending]).waitForTickRequest(hash, {
+        intervalMs: 60_000,
+        timeoutMs: 30,
+      }),
+    ).rejects.toThrow("user request is still pending after 30 ms");
+    expect(reads).toBe(1);
+    expect(Date.now() - started).toBeGreaterThanOrEqual(25);
+    expect(Date.now() - started).toBeLessThan(1_000);
+
     // An abort ends the pause between reads rather than waiting it out.
     const controller = new AbortController();
     const waiting = client([pending]).waitForTickRequest(hash, {
@@ -997,6 +1013,17 @@ describe("Price Oracle SDK", () => {
     expect(
       createSignedPriceRequest(PRIVATE_KEY, feeUtxos, 4).requests,
     ).toHaveLength(1);
+
+    // The Tick is locked the way the priced request chose, not by default.
+    const wallet = {
+      kind: "scriptPubKey-auth",
+      auth_data: `0014${"55".repeat(20)}`,
+    } as const;
+    expect(
+      createSignedPriceRequest(PRIVATE_KEY, feeUtxos, 4, wallet, {
+        withTick: true,
+      }).requests.map(({ payload }) => JSON.parse(payload).utxo_auth_method),
+    ).toEqual([wallet, wallet]);
   });
 
   test("checks a confirmed unspent Tick carrying the reported time under the trusted leaf", async () => {
@@ -1087,16 +1114,27 @@ describe("Price Oracle SDK", () => {
       ),
     ).rejects.toThrow("Tick");
 
-    for (const malformed of [
-      batch([]),
-      batch([tick(time), tick(time)]),
-      batch([tick(-1)]),
-      batch([tick("soon")]),
-      batch([{ ...tick(time), vout: -1 }]),
-    ])
+    // Each malformed batch fails on its own check, before anything is read.
+    calls = 0;
+    for (const [malformed, message] of [
+      [batch([]), "exactly one issued Tick"],
+      [batch([tick(time), tick(time)]), "exactly one issued Tick"],
+      [batch([tick(-1)]), "invalid Tick timestamp"],
+      [batch([tick("soon")]), "invalid Tick timestamp"],
+      [batch([{ ...tick(time), vout: -1 }]), "invalid Tick output index"],
+      [batch([{ ...tick(time), vout: 2 ** 32 }]), "invalid Tick output index"],
+      [
+        {
+          status: "executed" as const,
+          payload: JSON.stringify({ txid: "not-hex", results: [tick(time)] }),
+        },
+        "invalid issuance result",
+      ],
+    ] as const)
       await expect(
         verifyExecutedTick(malformed, ACCOUNT_VERIFICATION, rpc),
-      ).rejects.toThrow();
+      ).rejects.toThrow(message);
+    expect(calls).toBe(0);
     await expect(
       verifyExecutedTick(
         status,

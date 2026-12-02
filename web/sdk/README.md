@@ -73,8 +73,10 @@ timeout or abort ends the wait, not the request: it stays queued and can be
 waited on again. An error from a status read is not retried.
 
 Issuance follows block production. With one-minute blocks and two finality
-confirmations a request takes a few minutes, and a priced one can wait up to ten
-blocks for a feed the coordinator cannot price before it fails.
+confirmations a request takes a few minutes. A request that names a feed, with
+or without `withTick`, fails once it has waited more than ten blocks, whatever
+held it up: no price for the feed, a signer refusing the rate, or rounds given
+to other feeds. Its reason then reads `feed N was not issued in M blocks`.
 
 ## Tick Verification
 

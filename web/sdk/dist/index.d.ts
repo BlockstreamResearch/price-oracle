@@ -1,5 +1,6 @@
 export declare const WALLET_REQUEST_SIGNATURE_SCHEME = "bitcoin-signed-message-ecdsa-v1";
-export type OracleNetwork = "liquidv1" | "liquidtestnet" | "elementsregtest";
+declare const NETWORKS: readonly ["liquidv1", "liquidtestnet", "elementsregtest"];
+export type OracleNetwork = (typeof NETWORKS)[number];
 /** The active network assets and Storm Tree root, as the coordinator reports them. */
 export type OracleNetworkInfo = {
     network: OracleNetwork;
@@ -271,3 +272,4 @@ export declare function verifyExecutedSignedPrice(status: TickRequestStatus, ver
  */
 export declare function verifyExecutedTick(status: TickRequestStatus, verification: IssuedTickVerification, elements: ElementsRpcClient): Promise<IssuedTick | null>;
 export declare function createTickSpendPlan(tick: IssuedTick, resolution: PredictionResolution): TickSpendPlan;
+export {};

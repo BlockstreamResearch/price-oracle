@@ -13,13 +13,13 @@ const HEX_32 = /^[0-9a-f]{64}$/i;
 const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/i;
 const UNSPENDABLE_INTERNAL_KEY =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
-const NETWORKS: readonly string[] = [
-  "liquidv1",
-  "liquidtestnet",
-  "elementsregtest",
-];
+const NETWORKS = ["liquidv1", "liquidtestnet", "elementsregtest"] as const;
 
-export type OracleNetwork = "liquidv1" | "liquidtestnet" | "elementsregtest";
+export type OracleNetwork = (typeof NETWORKS)[number];
+
+function isOracleNetwork(value: unknown): value is OracleNetwork {
+  return (NETWORKS as readonly unknown[]).includes(value);
+}
 
 /** The active network assets and Storm Tree root, as the coordinator reports them. */
 export type OracleNetworkInfo = {
@@ -343,7 +343,7 @@ export class PriceOracleClient {
     };
     if (
       (verification.network !== undefined &&
-        !NETWORKS.includes(verification.network)) ||
+        !isOracleNetwork(verification.network)) ||
       Object.values(trusted).some(
         (value) =>
           value !== undefined &&
@@ -355,7 +355,7 @@ export class PriceOracleClient {
       );
 
     const info = await this.#json<OracleNetworkInfo>("/users/network");
-    if (!NETWORKS.includes(info?.network))
+    if (!isOracleNetwork(info?.network))
       throw new Error("coordinator network is not supported");
     if (
       verification.network !== undefined &&
@@ -452,10 +452,14 @@ export class PriceOracleClient {
         throw new Error(
           `user request failed: ${status.payload ?? "no reason given"}`,
         );
-      if (Date.now() + intervalMs > deadline)
+      // The wait gives up at its deadline, not an interval before it.
+      const left = deadline - Date.now();
+      if (left <= intervalMs) {
+        if (left > 0) await sleep(left, signal);
         throw new Error(
           `user request is still ${status.status} after ${timeoutMs} ms`,
         );
+      }
       await sleep(intervalMs, signal);
     }
   }
@@ -493,7 +497,7 @@ export function deriveAccount(
   if (!verification || typeof verification !== "object")
     throw new Error("trusted Account verification context is required");
   assertXOnlyPublicKey(verification.ownerPublicKey);
-  if (!NETWORKS.includes(verification.network))
+  if (!isOracleNetwork(verification.network))
     throw new Error("unsupported trusted Account network");
   if (
     [
@@ -907,24 +911,45 @@ export async function verifyExecutedSignedPrice(
     verification.verifierTapleafHash,
   );
 
-  const utxo = await elements.call<UnspentOutput>("gettxout", [
+  await assertUnspentOutput(
+    elements,
     executed.txid,
     executed.verifierVout,
+    { asset: verification.verifierAssetId, amountSats: 1, scriptPubKey },
+    "Verifier",
+  );
+
+  return executed;
+}
+
+/**
+ * Hold an output, read from the chain, against what the trusted context says
+ * it must be: confirmed, unspent, explicit, and of this asset, amount and script.
+ */
+async function assertUnspentOutput(
+  elements: ElementsRpcClient,
+  txid: string,
+  vout: number,
+  expected: { asset: string; amountSats: number; scriptPubKey: string },
+  name: string,
+): Promise<void> {
+  const utxo = await elements.call<UnspentOutput>("gettxout", [
+    txid,
+    vout,
     true,
   ]);
   if (
     !utxo ||
     !Number.isSafeInteger(utxo.confirmations) ||
     utxo.confirmations < 1 ||
-    utxo.asset?.toLowerCase() !== verification.verifierAssetId.toLowerCase() ||
-    utxo.value !== 0.00000001 ||
-    utxo.scriptPubKey.hex.toLowerCase() !== scriptPubKey
+    utxo.asset?.toLowerCase() !== expected.asset.toLowerCase() ||
+    typeof utxo.value !== "number" ||
+    Math.round(utxo.value * 100_000_000) !== expected.amountSats ||
+    utxo.scriptPubKey?.hex?.toLowerCase() !== expected.scriptPubKey
   )
     throw new Error(
-      "confirmed unspent Verifier does not match the trusted context",
+      `confirmed unspent ${name} does not match the trusted context`,
     );
-
-  return executed;
 }
 
 /**
@@ -954,23 +979,17 @@ export async function verifyExecutedTick(
     verification.tickTapleafHash,
   );
 
-  const utxo = await elements.call<UnspentOutput>("gettxout", [
+  await assertUnspentOutput(
+    elements,
     executed.txid,
     executed.result.vout,
-    true,
-  ]);
-  if (
-    !utxo ||
-    !Number.isSafeInteger(utxo.confirmations) ||
-    utxo.confirmations < 1 ||
-    utxo.asset?.toLowerCase() !== verification.tickAssetId.toLowerCase() ||
-    utxo.value === undefined ||
-    Math.round(utxo.value * 100_000_000) !== timestamp ||
-    utxo.scriptPubKey.hex.toLowerCase() !== scriptPubKey
-  )
-    throw new Error(
-      "confirmed unspent Tick does not match the trusted context",
-    );
+    {
+      asset: verification.tickAssetId,
+      amountSats: timestamp,
+      scriptPubKey,
+    },
+    "Tick",
+  );
 
   return {
     txid: executed.txid,
