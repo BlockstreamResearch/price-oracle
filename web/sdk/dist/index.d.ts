@@ -102,7 +102,7 @@ export type TickRequestStatus = {
     payload: string | null;
 };
 export type WaitOptions = {
-    /** Give up after this long; 15 minutes by default. */
+    /** Give up after this long; 15 minutes by default, `Infinity` for no limit. */
     timeoutMs?: number;
     /** Pause between status reads; 5 seconds by default. */
     intervalMs?: number;
@@ -233,7 +233,11 @@ export type OracleClientOptions = {
     retries?: number;
     /** Pause before the first retry, doubled for each later one; 500 ms by default. */
     retryDelayMs?: number;
-    /** How long one node is given to answer; 15 seconds by default. */
+    /**
+     * How long one node is given to answer; 15 seconds by default, `Infinity`
+     * for no limit. A read asks every node on each attempt, so with every node
+     * silent it can take `(retries + 1) × nodes × timeoutMs`, plus the pauses.
+     */
     timeoutMs?: number;
 };
 export declare class PriceOracleClient {

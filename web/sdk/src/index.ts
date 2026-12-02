@@ -15,6 +15,10 @@ const UNSPENDABLE_INTERNAL_KEY =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 const NETWORKS = ["liquidv1", "liquidtestnet", "elementsregtest"] as const;
 const NOT_COORDINATOR = "this node is not the coordinator";
+/** How long one request is given by default. */
+const DEFAULT_TIMEOUT_MS = 15_000;
+/** The longest delay timers keep; a longer one fires at once. */
+const MAX_TIMER_MS = 2_147_483_647;
 
 /** `fetch`, as far as the SDK calls it. */
 export type FetchLike = (
@@ -148,7 +152,7 @@ export type TickRequestStatus = {
 };
 
 export type WaitOptions = {
-  /** Give up after this long; 15 minutes by default. */
+  /** Give up after this long; 15 minutes by default, `Infinity` for no limit. */
   timeoutMs?: number;
   /** Pause between status reads; 5 seconds by default. */
   intervalMs?: number;
@@ -366,7 +370,11 @@ export type OracleClientOptions = {
   retries?: number;
   /** Pause before the first retry, doubled for each later one; 500 ms by default. */
   retryDelayMs?: number;
-  /** How long one node is given to answer; 15 seconds by default. */
+  /**
+   * How long one node is given to answer; 15 seconds by default, `Infinity`
+   * for no limit. A read asks every node on each attempt, so with every node
+   * silent it can take `(retries + 1) × nodes × timeoutMs`, plus the pauses.
+   */
   timeoutMs?: number;
 };
 
@@ -392,18 +400,21 @@ export class PriceOracleClient {
       fetch: fetcher = globalThis.fetch,
       retries = 2,
       retryDelayMs = 500,
-      timeoutMs = 15_000,
+      timeoutMs = DEFAULT_TIMEOUT_MS,
     } = typeof options === "function" ? { fetch: options } : options;
     const urls = typeof nodeUrls === "string" ? [nodeUrls] : [...nodeUrls];
     if (urls.length === 0)
       throw new Error("at least one coordinator URL is required");
     for (const url of urls) assertSecureUrl(url, "coordinator URL");
-    if (!Number.isInteger(retries) || retries < 0 || !(retryDelayMs >= 0))
+    if (
+      !Number.isInteger(retries) ||
+      retries < 0 ||
+      !(retryDelayMs >= 0 && retryDelayMs <= MAX_TIMER_MS)
+    )
       throw new Error(
         "retries must be a non-negative integer and their delay non-negative milliseconds",
       );
-    if (!(timeoutMs > 0))
-      throw new Error("timeoutMs must be positive milliseconds");
+    assertTimeoutMs(timeoutMs, "timeoutMs");
     this.#urls = urls.map((url) => url.replace(/\/$/, ""));
     this.#fetch = fetcher.bind(globalThis);
     this.#retries = retries;
@@ -544,8 +555,11 @@ export class PriceOracleClient {
     options: WaitOptions = {},
   ): Promise<TickRequestStatus> {
     const { timeoutMs = 900_000, intervalMs = 5_000, signal } = options;
-    if (!(timeoutMs > 0) || !(intervalMs > 0))
-      throw new Error("timeout and interval must be positive milliseconds");
+    assertTimeoutMs(timeoutMs, "timeout");
+    if (!(intervalMs > 0 && intervalMs <= MAX_TIMER_MS))
+      throw new Error(
+        `interval must be positive milliseconds, at most ${MAX_TIMER_MS}`,
+      );
 
     signal?.throwIfAborted();
 
@@ -553,7 +567,7 @@ export class PriceOracleClient {
     // outlast the wait, so a node that stops answering cannot hold it.
     const stop = new AbortController();
     const expired = new Error("the wait expired");
-    const timer = setTimeout(() => stop.abort(expired), timeoutMs);
+    const timer = after(timeoutMs, () => stop.abort(expired));
     const forward = () => stop.abort(signal?.reason);
     signal?.addEventListener("abort", forward, { once: true });
     const deadline = Date.now() + timeoutMs;
@@ -614,13 +628,17 @@ export class PriceOracleClient {
           return result;
         } catch (error) {
           if (!(error instanceof OracleApiError)) throw error;
-          // "Not the coordinator" says the least about why the call failed.
-          if (failure === undefined || failure.code === "not_coordinator")
-            failure = error;
           const elsewhere =
             error.code === "not_coordinator" ||
             (repeatable && isTransient(error));
-          if (!elsewhere) break;
+          // A node's definitive answer is the answer, whatever others did.
+          if (!elsewhere) {
+            failure = error;
+            break;
+          }
+          // "Not the coordinator" says the least about why the call failed.
+          if (failure === undefined || failure.code === "not_coordinator")
+            failure = error;
         }
       }
       const error = failure as OracleApiError;
@@ -1300,10 +1318,8 @@ async function fetchText(
 ): Promise<{ response: Response; text: string }> {
   signal?.throwIfAborted();
   const controller = new AbortController();
-  const timer = setTimeout(
-    () =>
-      controller.abort(new RequestTimeout(`no answer within ${timeoutMs} ms`)),
-    timeoutMs,
+  const timer = after(timeoutMs, () =>
+    controller.abort(new RequestTimeout(`no answer within ${timeoutMs} ms`)),
   );
   const forward = () => controller.abort(signal?.reason);
   signal?.addEventListener("abort", forward, { once: true });
@@ -1327,6 +1343,24 @@ async function fetchText(
   }
 }
 
+/** A request or wait limit: positive milliseconds a timer keeps, or `Infinity`. */
+function assertTimeoutMs(value: number, name: string): void {
+  if (!(value === Infinity || (value > 0 && value <= MAX_TIMER_MS)))
+    throw new Error(
+      `${name} must be positive milliseconds, at most ${MAX_TIMER_MS}, or Infinity`,
+    );
+}
+
+/** `setTimeout`, armed only for a delay a timer can keep: `Infinity` never fires. */
+function after(
+  milliseconds: number,
+  run: () => void,
+): ReturnType<typeof setTimeout> | undefined {
+  return milliseconds <= MAX_TIMER_MS
+    ? setTimeout(run, milliseconds)
+    : undefined;
+}
+
 function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   return new Promise((resolve, reject) => {
     if (signal?.aborted) return reject(signal.reason);
@@ -1334,10 +1368,13 @@ function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
       clearTimeout(timer);
       reject(signal?.reason);
     };
-    const timer = setTimeout(() => {
-      signal?.removeEventListener("abort", abort);
-      resolve();
-    }, milliseconds);
+    const timer = setTimeout(
+      () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      },
+      Math.min(milliseconds, MAX_TIMER_MS),
+    );
     signal?.addEventListener("abort", abort, { once: true });
   });
 }

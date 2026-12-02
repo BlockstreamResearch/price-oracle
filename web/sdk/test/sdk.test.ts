@@ -1244,6 +1244,21 @@ describe("Price Oracle SDK", () => {
     ).rejects.toThrow("fetch failed");
     expect(calls).toBe(1);
 
+    // The pause before each retry is twice the one before it.
+    const asked: number[] = [];
+    await expect(
+      new PriceOracleClient("https://coordinator.test", {
+        fetch: async () => {
+          asked.push(performance.now());
+          throw new TypeError("fetch failed");
+        },
+        retryDelayMs: 40,
+      }).getPriceFeeds(),
+    ).rejects.toThrow("fetch failed");
+    expect(asked).toHaveLength(3);
+    expect(asked[1] - asked[0]).toBeGreaterThanOrEqual(35);
+    expect(asked[2] - asked[1]).toBeGreaterThanOrEqual(75);
+
     // What the node decided is not asked again.
     for (const fail of [status(400), status(404), status(409)]) {
       await expect(client(1, fail).getPriceFeeds()).rejects.toThrow("busy");
@@ -1355,10 +1370,49 @@ describe("Price Oracle SDK", () => {
       hung.waitForTickRequest(hash, { signal: controller.signal }),
     ).rejects.toThrow("left the page");
 
-    for (const timeoutMs of [0, -1, Number.NaN])
+    // The wait's limit and abort also cut short a pause between retries.
+    const failing = new PriceOracleClient("https://coordinator.test", {
+      fetch: async () =>
+        Response.json({ error: "internal server error" }, { status: 500 }),
+      retryDelayMs: 10_000,
+    });
+    const paused = Date.now();
+    await expect(
+      failing.waitForTickRequest(hash, { timeoutMs: 30 }),
+    ).rejects.toThrow("user request status was not read within 30 ms");
+    const leaving = new AbortController();
+    setTimeout(() => leaving.abort(new Error("left the page")), 10);
+    await expect(
+      failing.waitForTickRequest(hash, { signal: leaving.signal }),
+    ).rejects.toThrow("left the page");
+    expect(Date.now() - paused).toBeLessThan(1_000);
+
+    // `Infinity` lifts a limit; it does not fire at once as a timer would.
+    const slow = new PriceOracleClient("https://coordinator.test", {
+      fetch: () =>
+        new Promise((resolve) =>
+          setTimeout(() => resolve(Response.json([])), 30),
+        ),
+      timeoutMs: Infinity,
+    });
+    expect(await slow.getPriceFeeds()).toEqual([]);
+    const endless = new AbortController();
+    setTimeout(() => endless.abort(new Error("left the page")), 30);
+    await expect(
+      hung.waitForTickRequest(hash, {
+        timeoutMs: Infinity,
+        signal: endless.signal,
+      }),
+    ).rejects.toThrow("left the page");
+
+    for (const timeoutMs of [0, -1, Number.NaN, 2 ** 31])
       expect(
         () => new PriceOracleClient("https://coordinator.test", { timeoutMs }),
       ).toThrow("timeoutMs");
+    for (const timeoutMs of [0, Number.NaN, 2 ** 31])
+      await expect(
+        hung.waitForTickRequest(hash, { timeoutMs }),
+      ).rejects.toThrow("timeout must be positive");
   });
 
   test("finds the coordinator among the nodes it is given and stays with it", async () => {
@@ -1422,6 +1476,91 @@ describe("Price Oracle SDK", () => {
       .catch((error) => error);
     expect(none.code).toBe("not_coordinator");
     expect(asked).toHaveLength(3);
+
+    // Answers as `answer` says for each node, counting the calls.
+    const nodes = (
+      answer: (node: string) => Response | Promise<Response>,
+      options: object = {},
+    ) => {
+      asked.length = 0;
+      return new PriceOracleClient(
+        ["https://a.test", "https://b.test", "https://c.test"],
+        {
+          fetch: async (url) => {
+            const node = new URL(url).origin;
+            asked.push(node);
+            return answer(node);
+          },
+          retryDelayMs: 1,
+          ...options,
+        },
+      );
+    };
+
+    // A submission goes no further than a node that failed in another way.
+    for (const [fail, code] of [
+      [
+        () => Response.json({ error: "overloaded" }, { status: 503 }),
+        "unavailable",
+      ],
+      [() => Response.json({ error: "oops" }, { status: 500 }), "server_error"],
+      [() => new Promise<Response>(() => {}), "timeout"],
+    ] as const) {
+      await expect(
+        nodes(
+          (node) =>
+            node === "https://a.test"
+              ? fail()
+              : Response.json({ request_hash: node }),
+          { timeoutMs: 20 },
+        ).submitTickRequest(request),
+      ).rejects.toMatchObject({ code });
+      expect(asked).toEqual(["https://a.test"]);
+    }
+
+    // What the coordinator decided stands, though a node before it failed.
+    await expect(
+      nodes((node) =>
+        node === "https://a.test"
+          ? Promise.reject(new TypeError("fetch failed"))
+          : node === "https://b.test"
+            ? Response.json(
+                { error: "user request not found" },
+                { status: 404 },
+              )
+            : notCoordinator(),
+      ).getTickRequest("ab".repeat(32)),
+    ).rejects.toMatchObject({ code: "not_found" });
+    expect(asked).toEqual(["https://a.test", "https://b.test"]);
+
+    // A coordinator that is briefly down is asked again: its failure, not the
+    // others' "not the coordinator", decides whether the read is retried.
+    let down = 1;
+    const restarting = nodes((node) =>
+      node !== "https://b.test"
+        ? notCoordinator()
+        : down-- > 0
+          ? Promise.reject(new TypeError("fetch failed"))
+          : Response.json([]),
+    );
+    expect(await restarting.getPriceFeeds()).toEqual([]);
+    expect(restarting.nodeUrl).toBe("https://b.test");
+    expect(asked).toEqual([
+      "https://a.test",
+      "https://b.test",
+      "https://c.test",
+      "https://a.test",
+      "https://b.test",
+    ]);
+    const gone = await nodes((node) =>
+      node === "https://b.test"
+        ? Promise.reject(new TypeError("fetch failed"))
+        : notCoordinator(),
+    )
+      .getPriceFeeds()
+      .catch((error) => error);
+    expect(gone.code).toBe("network");
+    expect(asked).toHaveLength(9);
 
     expect(() => new PriceOracleClient([])).toThrow("at least one");
     expect(

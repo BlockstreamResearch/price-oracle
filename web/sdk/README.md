@@ -60,7 +60,8 @@ try {
 A read is repeated when no node answered it in time or one answered 408, 429
 or a server error (5xx): twice by default, after 500 ms and then 1 s.
 `new PriceOracleClient(url, { retries, retryDelayMs, timeoutMs })` changes
-that, and `retries: 0` turns it off. A submission is never repeated: a node that
+that, `retries: 0` turns it off, and `timeoutMs: Infinity` lifts the limit. A
+submission is never repeated: a node that
 did not answer, or failed while handling it, may still have queued it, and
 sending it again answers `conflict` if it did.
 
@@ -79,6 +80,12 @@ const oracle = new PriceOracleClient([
 
 `oracle.nodeUrl` is the node the next call goes to first. Every URL must be a
 member of the same network; none of them replaces the trust anchors below.
+
+Each attempt asks every node in turn, and each node gets the full `timeoutMs`.
+With every node silent, one read can therefore take up to
+`(retries + 1) × nodes × timeoutMs` plus the pauses: about 136 seconds for
+three nodes and the defaults. To bound it harder, lower `timeoutMs` or
+`retries`.
 
 ## Network Metadata
 
@@ -109,10 +116,10 @@ changes with membership.
 `processing` is broadcast, and `included` is in a block a reorg can still
 orphan. A `failed` request rejects with the coordinator's reason.
 
-`options` takes `timeoutMs` (15 minutes by default), `intervalMs` (5 seconds),
-an `AbortSignal`, and an `onStatus` callback called with every status read. A
-timeout or abort ends the wait, not the request: it stays queued and can be
-waited on again. A status read is retried like any other read, and an error
+`options` takes `timeoutMs` (15 minutes by default, `Infinity` for none),
+`intervalMs` (5 seconds), an `AbortSignal`, and an `onStatus` callback called
+with every status read. A timeout or abort ends the wait, not the request: it
+stays queued and can be waited on again. A status read is retried like any other read, and an error
 that outlasts the retries ends the wait. The timeout and the signal also cut
 short a status read in progress, so a node that stops answering cannot hold the
 wait past them.
