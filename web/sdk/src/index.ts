@@ -62,26 +62,34 @@ export class OracleApiError extends Error {
   }
 }
 
-/** An Elements RPC failure, with the node's own message when it sent one. */
+/**
+ * An Elements RPC failure, with the node's own message when it sent one;
+ * status 0 when the node did not answer.
+ */
 export class ElementsRpcError extends Error {
   readonly status: number;
   /** The JSON-RPC error code, such as -5 for an unknown transaction. */
   readonly code: number | undefined;
 
-  constructor(message: string, status: number, code?: number) {
-    super(message);
+  constructor(
+    message: string,
+    status: number,
+    code?: number,
+    options?: ErrorOptions,
+  ) {
+    super(message, options);
     this.name = "ElementsRpcError";
     this.status = status;
     this.code = code;
   }
 }
 
-/** An Esplora answer that is not a success. */
+/** An Esplora answer that is not a success, or no answer (status 0). */
 export class EsploraError extends Error {
   readonly status: number;
 
-  constructor(message: string, status: number) {
-    super(message);
+  constructor(message: string, status: number, options?: ErrorOptions) {
+    super(message, options);
     this.name = "EsploraError";
     this.status = status;
   }
@@ -314,28 +322,46 @@ export type RpcOptions = {
   username?: string;
   password?: string;
   fetch?: FetchLike;
-  /** How long the node is given to answer; 15 seconds by default. */
+  /** How long the node is given to answer; 15 seconds by default, `Infinity` for no limit. */
   timeoutMs?: number;
+  /**
+   * How long the `scantxoutset` of `getScriptUtxos` is given; 5 minutes by
+   * default. It walks the whole UTXO set, and the node keeps scanning after
+   * the client gives up, refusing another scan until it is done.
+   */
+  scanTimeoutMs?: number;
 };
 
 export class ElementsRpcClient implements ChainClient {
   readonly #options: RpcOptions;
+  readonly #timeoutMs: number;
+  readonly #scanTimeoutMs: number;
   #requestId = 0;
 
   constructor(options: RpcOptions) {
-    if (options.timeoutMs !== undefined && !(options.timeoutMs > 0))
-      throw new Error("timeoutMs must be positive milliseconds");
+    const { timeoutMs = DEFAULT_TIMEOUT_MS, scanTimeoutMs = 300_000 } = options;
+    assertTimeoutMs(timeoutMs, "timeoutMs");
+    assertTimeoutMs(scanTimeoutMs, "scanTimeoutMs");
     this.#options = options;
+    this.#timeoutMs = timeoutMs;
+    this.#scanTimeoutMs = scanTimeoutMs;
   }
 
-  async call<Result>(method: string, params: unknown[] = []): Promise<Result> {
+  call<Result>(method: string, params: unknown[] = []): Promise<Result> {
+    return this.#call(method, params, this.#timeoutMs);
+  }
+
+  async #call<Result>(
+    method: string,
+    params: unknown[],
+    timeoutMs: number,
+  ): Promise<Result> {
     const headers = new Headers({ "content-type": "application/json" });
     if (this.#options.username !== undefined) {
       const credentials = `${this.#options.username}:${this.#options.password ?? ""}`;
       headers.set("authorization", `Basic ${btoa(credentials)}`);
     }
     const fetcher = this.#options.fetch ?? globalThis.fetch;
-    const timeoutMs = this.#options.timeoutMs ?? 15_000;
     let response: Response;
     let text: string;
     try {
@@ -359,8 +385,15 @@ export class ElementsRpcClient implements ChainClient {
         throw new ElementsRpcError(
           `Elements RPC did not answer within ${timeoutMs} ms`,
           0,
+          undefined,
+          { cause: error },
         );
-      throw error;
+      throw new ElementsRpcError(
+        `Elements RPC could not be reached: ${errorMessage(error)}`,
+        0,
+        undefined,
+        { cause: error },
+      );
     }
     // The node reports a failed call in the body of an HTTP error, so the
     // body is read before the status is judged.
@@ -408,25 +441,36 @@ export class ElementsRpcClient implements ChainClient {
 
   async getScriptUtxos(scriptPubKey: string): Promise<OracleUtxo[]> {
     assertHex(scriptPubKey, "scriptPubKey");
-    const result = await this.call<{
+    const result = await this.#call<{
       unspents: Array<{
         txid: string;
         vout: number;
         scriptPubKey: string;
-        amount: number;
+        amount?: number;
         asset?: string;
         height?: number;
       }>;
-    }>("scantxoutset", ["start", [{ desc: `raw(${scriptPubKey})` }]]);
+    }>(
+      "scantxoutset",
+      ["start", [{ desc: `raw(${scriptPubKey})` }]],
+      this.#scanTimeoutMs,
+    );
 
-    return result.unspents.map((utxo) => ({
-      txid: utxo.txid,
-      vout: utxo.vout,
-      scriptPubKey: utxo.scriptPubKey,
-      amountSats: Math.round(utxo.amount * 100_000_000),
-      ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
-      ...(utxo.height === undefined ? {} : { height: utxo.height }),
-    }));
+    // A confidential output has no amount to report, as with Esplora.
+    return result.unspents.flatMap((utxo) =>
+      typeof utxo.amount === "number" && Number.isFinite(utxo.amount)
+        ? [
+            {
+              txid: utxo.txid,
+              vout: utxo.vout,
+              scriptPubKey: utxo.scriptPubKey,
+              amountSats: Math.round(utxo.amount * 100_000_000),
+              ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
+              ...(utxo.height === undefined ? {} : { height: utxo.height }),
+            },
+          ]
+        : [],
+    );
   }
 
   async getTransactionConfirmations(txid: string): Promise<number> {
@@ -463,7 +507,7 @@ type EsploraStatus = { confirmed: boolean; block_height?: number };
  */
 export type EsploraClientOptions = {
   fetch?: FetchLike;
-  /** How long Esplora is given to answer; 15 seconds by default. */
+  /** How long Esplora is given to answer; 15 seconds by default, `Infinity` for no limit. */
   timeoutMs?: number;
 };
 
@@ -473,11 +517,12 @@ export class EsploraClient implements ChainClient {
   readonly #timeoutMs: number;
 
   constructor(url: string, options: FetchLike | EsploraClientOptions = {}) {
-    const { fetch: fetcher = globalThis.fetch, timeoutMs = 15_000 } =
-      typeof options === "function" ? { fetch: options } : options;
+    const {
+      fetch: fetcher = globalThis.fetch,
+      timeoutMs = DEFAULT_TIMEOUT_MS,
+    } = typeof options === "function" ? { fetch: options } : options;
     assertSecureUrl(url, "Esplora URL");
-    if (!(timeoutMs > 0))
-      throw new Error("timeoutMs must be positive milliseconds");
+    assertTimeoutMs(timeoutMs, "timeoutMs");
     this.#url = url.replace(/\/$/, "");
     this.#fetch = fetcher.bind(globalThis);
     this.#timeoutMs = timeoutMs;
@@ -579,7 +624,9 @@ export class EsploraClient implements ChainClient {
       ({ response, text } = await fetchText(
         this.#fetch,
         `${this.#url}${path}`,
-        { redirect: "error" },
+        // Esplora lets an unspent output's answer be cached for a while, and
+        // a spend inside that while must not read as unspent.
+        { redirect: "error", cache: "no-store" },
         this.#timeoutMs,
       ));
     } catch (error) {
@@ -587,8 +634,13 @@ export class EsploraClient implements ChainClient {
         throw new EsploraError(
           `Esplora did not answer within ${this.#timeoutMs} ms`,
           0,
+          { cause: error },
         );
-      throw error;
+      throw new EsploraError(
+        `Esplora could not be reached: ${errorMessage(error)}`,
+        0,
+        { cause: error },
+      );
     }
     if (optional && response.status === 404) return null as Result;
     if (!response.ok)
@@ -1574,6 +1626,10 @@ async function fetchText(
     clearTimeout(timer);
     signal?.removeEventListener("abort", forward);
   }
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
 }
 
 /** A request or wait limit: positive milliseconds a timer keeps, or `Infinity`. */

@@ -57,8 +57,16 @@ HTTP on loopback, and redirects are rejected.
 
 A failed RPC call throws an `ElementsRpcError` with the node's own message and
 JSON-RPC `code`, and a failed Esplora read an `EsploraError`; both carry the
-HTTP `status`. Each endpoint is given 15 seconds to answer, `timeoutMs` in the
-options of either client, and one that does not throws with `status` 0.
+HTTP `status`. An endpoint that cannot be reached, or does not answer in time,
+throws the same error with `status` 0 and the underlying failure as its
+`cause`. Each endpoint is given 15 seconds to answer, `timeoutMs` in the
+options of either client, or `Infinity` for no limit. The `scantxoutset` of
+`ElementsRpcClient.getScriptUtxos` walks the whole UTXO set, so it gets 5
+minutes, `scanTimeoutMs`; the node goes on scanning after the client gives up
+and refuses another scan until it is done.
+
+Esplora is always read past the browser's HTTP cache: Esplora lets its answer
+for an unspent output be cached, and a spend must not read as unspent.
 
 ## Errors, Retries and Several Nodes
 

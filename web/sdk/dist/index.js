@@ -28,23 +28,26 @@ export class OracleApiError extends Error {
         this.status = status;
     }
 }
-/** An Elements RPC failure, with the node's own message when it sent one. */
+/**
+ * An Elements RPC failure, with the node's own message when it sent one;
+ * status 0 when the node did not answer.
+ */
 export class ElementsRpcError extends Error {
     status;
     /** The JSON-RPC error code, such as -5 for an unknown transaction. */
     code;
-    constructor(message, status, code) {
-        super(message);
+    constructor(message, status, code, options) {
+        super(message, options);
         this.name = "ElementsRpcError";
         this.status = status;
         this.code = code;
     }
 }
-/** An Esplora answer that is not a success. */
+/** An Esplora answer that is not a success, or no answer (status 0). */
 export class EsploraError extends Error {
     status;
-    constructor(message, status) {
-        super(message);
+    constructor(message, status, options) {
+        super(message, options);
         this.name = "EsploraError";
         this.status = status;
     }
@@ -54,20 +57,27 @@ function isOracleNetwork(value) {
 }
 export class ElementsRpcClient {
     #options;
+    #timeoutMs;
+    #scanTimeoutMs;
     #requestId = 0;
     constructor(options) {
-        if (options.timeoutMs !== undefined && !(options.timeoutMs > 0))
-            throw new Error("timeoutMs must be positive milliseconds");
+        const { timeoutMs = DEFAULT_TIMEOUT_MS, scanTimeoutMs = 300_000 } = options;
+        assertTimeoutMs(timeoutMs, "timeoutMs");
+        assertTimeoutMs(scanTimeoutMs, "scanTimeoutMs");
         this.#options = options;
+        this.#timeoutMs = timeoutMs;
+        this.#scanTimeoutMs = scanTimeoutMs;
     }
-    async call(method, params = []) {
+    call(method, params = []) {
+        return this.#call(method, params, this.#timeoutMs);
+    }
+    async #call(method, params, timeoutMs) {
         const headers = new Headers({ "content-type": "application/json" });
         if (this.#options.username !== undefined) {
             const credentials = `${this.#options.username}:${this.#options.password ?? ""}`;
             headers.set("authorization", `Basic ${btoa(credentials)}`);
         }
         const fetcher = this.#options.fetch ?? globalThis.fetch;
-        const timeoutMs = this.#options.timeoutMs ?? 15_000;
         let response;
         let text;
         try {
@@ -84,8 +94,8 @@ export class ElementsRpcClient {
         }
         catch (error) {
             if (error instanceof RequestTimeout)
-                throw new ElementsRpcError(`Elements RPC did not answer within ${timeoutMs} ms`, 0);
-            throw error;
+                throw new ElementsRpcError(`Elements RPC did not answer within ${timeoutMs} ms`, 0, undefined, { cause: error });
+            throw new ElementsRpcError(`Elements RPC could not be reached: ${errorMessage(error)}`, 0, undefined, { cause: error });
         }
         // The node reports a failed call in the body of an HTTP error, so the
         // body is read before the status is judged.
@@ -114,15 +124,20 @@ export class ElementsRpcClient {
     }
     async getScriptUtxos(scriptPubKey) {
         assertHex(scriptPubKey, "scriptPubKey");
-        const result = await this.call("scantxoutset", ["start", [{ desc: `raw(${scriptPubKey})` }]]);
-        return result.unspents.map((utxo) => ({
-            txid: utxo.txid,
-            vout: utxo.vout,
-            scriptPubKey: utxo.scriptPubKey,
-            amountSats: Math.round(utxo.amount * 100_000_000),
-            ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
-            ...(utxo.height === undefined ? {} : { height: utxo.height }),
-        }));
+        const result = await this.#call("scantxoutset", ["start", [{ desc: `raw(${scriptPubKey})` }]], this.#scanTimeoutMs);
+        // A confidential output has no amount to report, as with Esplora.
+        return result.unspents.flatMap((utxo) => typeof utxo.amount === "number" && Number.isFinite(utxo.amount)
+            ? [
+                {
+                    txid: utxo.txid,
+                    vout: utxo.vout,
+                    scriptPubKey: utxo.scriptPubKey,
+                    amountSats: Math.round(utxo.amount * 100_000_000),
+                    ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
+                    ...(utxo.height === undefined ? {} : { height: utxo.height }),
+                },
+            ]
+            : []);
     }
     async getTransactionConfirmations(txid) {
         if (!HEX_32.test(txid)) {
@@ -148,10 +163,9 @@ export class EsploraClient {
     #fetch;
     #timeoutMs;
     constructor(url, options = {}) {
-        const { fetch: fetcher = globalThis.fetch, timeoutMs = 15_000 } = typeof options === "function" ? { fetch: options } : options;
+        const { fetch: fetcher = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, } = typeof options === "function" ? { fetch: options } : options;
         assertSecureUrl(url, "Esplora URL");
-        if (!(timeoutMs > 0))
-            throw new Error("timeoutMs must be positive milliseconds");
+        assertTimeoutMs(timeoutMs, "timeoutMs");
         this.#url = url.replace(/\/$/, "");
         this.#fetch = fetcher.bind(globalThis);
         this.#timeoutMs = timeoutMs;
@@ -221,12 +235,15 @@ export class EsploraClient {
         let response;
         let text;
         try {
-            ({ response, text } = await fetchText(this.#fetch, `${this.#url}${path}`, { redirect: "error" }, this.#timeoutMs));
+            ({ response, text } = await fetchText(this.#fetch, `${this.#url}${path}`, 
+            // Esplora lets an unspent output's answer be cached for a while, and
+            // a spend inside that while must not read as unspent.
+            { redirect: "error", cache: "no-store" }, this.#timeoutMs));
         }
         catch (error) {
             if (error instanceof RequestTimeout)
-                throw new EsploraError(`Esplora did not answer within ${this.#timeoutMs} ms`, 0);
-            throw error;
+                throw new EsploraError(`Esplora did not answer within ${this.#timeoutMs} ms`, 0, { cause: error });
+            throw new EsploraError(`Esplora could not be reached: ${errorMessage(error)}`, 0, { cause: error });
         }
         if (optional && response.status === 404)
             return null;
@@ -892,6 +909,9 @@ async function fetchText(fetcher, url, init, timeoutMs, signal) {
         clearTimeout(timer);
         signal?.removeEventListener("abort", forward);
     }
+}
+function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
 }
 /** A request or wait limit: positive milliseconds a timer keeps, or `Infinity`. */
 function assertTimeoutMs(value, name) {

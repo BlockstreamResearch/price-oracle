@@ -1610,6 +1610,21 @@ describe("Price Oracle SDK", () => {
     await expect(
       rpc(() => new Response("not json")).call("getblockcount"),
     ).rejects.toThrow("not JSON");
+
+    // No answer at all is an `ElementsRpcError` too, with status 0.
+    const cause = new TypeError("fetch failed");
+    const unreachable = (await new ElementsRpcClient({
+      url: "http://127.0.0.1:18884",
+      fetch: () => Promise.reject(cause),
+    })
+      .call("getblockcount")
+      .catch((error) => error)) as ElementsRpcError;
+    expect(unreachable).toBeInstanceOf(ElementsRpcError);
+    expect(unreachable).toMatchObject({
+      status: 0,
+      message: "Elements RPC could not be reached: fetch failed",
+    });
+    expect(unreachable.cause).toBe(cause);
   });
 
   test("gives a chain endpoint a limited time to answer", async () => {
@@ -1638,8 +1653,60 @@ describe("Price Oracle SDK", () => {
       status: 0,
       message: "Elements RPC did not answer within 20 ms",
     });
+    // The README promises the underlying failure as `cause` here too.
+    for (const error of [late, rpc])
+      expect(error.cause).toMatchObject({
+        message: "no answer within 20 ms",
+      });
 
-    for (const timeoutMs of [0, -1, Number.NaN]) {
+    // A scan of the UTXO set has a longer budget of its own.
+    const slow = (): Promise<Response> =>
+      new Promise((resolve) =>
+        setTimeout(
+          () => resolve(Response.json({ result: { unspents: [] } })),
+          40,
+        ),
+      );
+    const scanning = new ElementsRpcClient({
+      url: "https://rpc.test",
+      fetch: slow,
+      timeoutMs: 20,
+    });
+    expect(await scanning.getScriptUtxos(ACCOUNT.script_pubkey)).toEqual([]);
+    await expect(scanning.call("getblockcount")).rejects.toThrow(
+      "did not answer within 20 ms",
+    );
+    await expect(
+      new ElementsRpcClient({
+        url: "https://rpc.test",
+        fetch: slow,
+        scanTimeoutMs: 20,
+      }).getScriptUtxos(ACCOUNT.script_pubkey),
+    ).rejects.toThrow("Elements RPC did not answer within 20 ms");
+    // `Infinity` lifts a limit rather than firing at once.
+    expect(
+      await new ElementsRpcClient({
+        url: "https://rpc.test",
+        fetch: slow,
+        timeoutMs: Infinity,
+      }).call("getblockcount"),
+    ).toEqual({ unspents: [] });
+
+    // No answer at all is an `EsploraError` too, with status 0.
+    const cause = new TypeError("Failed to fetch");
+    const unreachable = await new EsploraClient("https://esplora.test", () =>
+      Promise.reject(cause),
+    )
+      .getScriptUtxos(ACCOUNT.script_pubkey)
+      .catch((error) => error);
+    expect(unreachable).toBeInstanceOf(EsploraError);
+    expect(unreachable).toMatchObject({
+      status: 0,
+      message: "Esplora could not be reached: Failed to fetch",
+    });
+    expect(unreachable.cause).toBe(cause);
+
+    for (const timeoutMs of [0, -1, Number.NaN, 2 ** 31]) {
       expect(
         () => new EsploraClient("https://esplora.test", { timeoutMs }),
       ).toThrow("timeoutMs");
@@ -1647,6 +1714,10 @@ describe("Price Oracle SDK", () => {
         () => new ElementsRpcClient({ url: "https://rpc.test", timeoutMs }),
       ).toThrow("timeoutMs");
     }
+    expect(
+      () =>
+        new ElementsRpcClient({ url: "https://rpc.test", scanTimeoutMs: 0 }),
+    ).toThrow("scanTimeoutMs");
   });
 
   test("reads the same chain facts through Esplora as through Elements RPC", async () => {
@@ -1664,7 +1735,12 @@ describe("Price Oracle SDK", () => {
         // Unconfirmed, so it cannot pay a request yet, and confidential:
         // no amount to report.
         { txid, vout: 2, value: 7, status: { confirmed: false } },
-        { txid, vout: 3, valuecommitment: "08".repeat(33), status: {} },
+        {
+          txid,
+          vout: 3,
+          valuecommitment: "08".repeat(33),
+          status: { confirmed: true, block_height: 98 },
+        },
       ],
       [`/tx/${txid}`]: {
         vout: [
@@ -1684,6 +1760,8 @@ describe("Price Oracle SDK", () => {
       "https://esplora.test/api/",
       async (url, init) => {
         expect(init?.redirect).toBe("error");
+        // A spend must never read as unspent from the browser's cache.
+        expect(init?.cache).toBe("no-store");
         const path = url.replace("https://esplora.test/api", "");
         asked.push(path);
         return path in routes
@@ -1753,6 +1831,30 @@ describe("Price Oracle SDK", () => {
         }),
     });
     expect(await rpc.getUnspentOutput(txid, 1)).toEqual(explicit);
+    // And the same list of outputs that can pay a request.
+    const scan = new ElementsRpcClient({
+      url: "http://127.0.0.1:18884",
+      fetch: async () =>
+        Response.json({
+          result: {
+            unspents: [
+              {
+                txid,
+                vout: 1,
+                scriptPubKey: script,
+                amount: 0.001,
+                asset: "05".repeat(32),
+                height: 98,
+              },
+              { txid, vout: 3, scriptPubKey: script, height: 98 },
+            ],
+          },
+          error: null,
+        }),
+    });
+    expect(await scan.getScriptUtxos(script)).toEqual(
+      await esplora.getScriptUtxos(script),
+    );
 
     const failed = (await new EsploraClient(
       "https://esplora.test",

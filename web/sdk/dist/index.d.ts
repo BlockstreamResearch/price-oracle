@@ -18,17 +18,20 @@ export declare class OracleApiError extends Error {
     readonly status: number;
     constructor(message: string, code: OracleErrorCode, status: number, options?: ErrorOptions);
 }
-/** An Elements RPC failure, with the node's own message when it sent one. */
+/**
+ * An Elements RPC failure, with the node's own message when it sent one;
+ * status 0 when the node did not answer.
+ */
 export declare class ElementsRpcError extends Error {
     readonly status: number;
     /** The JSON-RPC error code, such as -5 for an unknown transaction. */
     readonly code: number | undefined;
-    constructor(message: string, status: number, code?: number);
+    constructor(message: string, status: number, code?: number, options?: ErrorOptions);
 }
-/** An Esplora answer that is not a success. */
+/** An Esplora answer that is not a success, or no answer (status 0). */
 export declare class EsploraError extends Error {
     readonly status: number;
-    constructor(message: string, status: number);
+    constructor(message: string, status: number, options?: ErrorOptions);
 }
 export type OracleNetwork = (typeof NETWORKS)[number];
 /** The active network assets and Storm Tree root, as the coordinator reports them. */
@@ -241,8 +244,14 @@ export type RpcOptions = {
     username?: string;
     password?: string;
     fetch?: FetchLike;
-    /** How long the node is given to answer; 15 seconds by default. */
+    /** How long the node is given to answer; 15 seconds by default, `Infinity` for no limit. */
     timeoutMs?: number;
+    /**
+     * How long the `scantxoutset` of `getScriptUtxos` is given; 5 minutes by
+     * default. It walks the whole UTXO set, and the node keeps scanning after
+     * the client gives up, refusing another scan until it is done.
+     */
+    scanTimeoutMs?: number;
 };
 export declare class ElementsRpcClient implements ChainClient {
     #private;
@@ -260,7 +269,7 @@ export declare class ElementsRpcClient implements ChainClient {
  */
 export type EsploraClientOptions = {
     fetch?: FetchLike;
-    /** How long Esplora is given to answer; 15 seconds by default. */
+    /** How long Esplora is given to answer; 15 seconds by default, `Infinity` for no limit. */
     timeoutMs?: number;
 };
 export declare class EsploraClient implements ChainClient {
