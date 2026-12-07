@@ -5,6 +5,7 @@ use contracts::artifacts::{
     auth::{AuthProgram, derived_auth::AuthWitness},
     treasury::{TreasuryProgram, derived_treasury::TreasuryWitness},
 };
+use contracts::auth::AuthSpendPath;
 use serde::Deserialize;
 use simplex::{
     either::Either,
@@ -13,7 +14,7 @@ use simplex::{
     simplicityhl::elements::{
         AssetId, BlockHash, Script, opcodes, pset::PartiallySignedTransaction, script::Instruction,
     },
-    transaction::{FinalTransaction, PartialInput, ProgramInput, ProgramSignature, UTXO},
+    transaction::{FinalTransaction, PartialInput, ProgramInput, UTXO},
 };
 
 use super::{assets::StormEyeContractData, user_requests::UserRequestError};
@@ -82,11 +83,7 @@ pub(crate) fn add_storm_eye_input(
     transaction.add_program_input(
         PartialInput::new(utxo.clone()),
         ProgramInput::new(Box::new(program.as_ref().clone()), witness),
-        Some(
-            ProgramSignature::new("PATH")
-                .at_path(["Left", "1", "0"])
-                .tagged(STORM_EYE_TAG),
-        ),
+        AuthSpendPath::required_signature(),
     );
 }
 
