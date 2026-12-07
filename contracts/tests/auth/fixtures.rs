@@ -2,9 +2,7 @@
 
 use simplex::{
     constants::DUMMY_SIGNATURE,
-    program::ProgramError,
     provider::SimplicityNetwork,
-    signer::SignerError,
     simplicityhl::elements::{AssetId, Script},
     transaction::{
         FinalTransaction, NativeSignature, PartialInput, partial_input::IssuanceInput, utxo::UTXO,
@@ -18,6 +16,7 @@ use contracts::auth::{
     WitnessStep, build_tree, witness_proof,
 };
 
+pub use super::common::assert_covenant_rejects;
 use super::common::wait_for_confirmation;
 
 pub const STORM_EYE_SUPPLY: u64 = 10_000;
@@ -187,20 +186,5 @@ impl StormEyeFixture {
         assert_eq!(utxos.len(), amounts.len());
 
         Ok(utxos)
-    }
-}
-
-#[track_caller]
-pub fn assert_covenant_rejects(context: &simplex::TestContext, tx: &FinalTransaction) {
-    match context.get_default_signer().broadcast(tx) {
-        Err(SignerError::Program(ProgramError::ProgramExecution {
-            input_index,
-            source,
-            ..
-        })) => {
-            println!("covenant rejected input {input_index} as expected: {source}");
-        }
-        Err(other) => panic!("expected the covenant to reject the transaction, got: {other}"),
-        Ok(_) => panic!("expected the covenant to reject the transaction, but it was accepted"),
     }
 }
