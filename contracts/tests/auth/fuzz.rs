@@ -14,7 +14,7 @@ use simplex::fuzz::proptest::prelude::any;
 use simplex::fuzz::proptest::prop_oneof;
 use simplex::fuzz::proptest::sample::select;
 use simplex::fuzz::proptest::strategy::Strategy;
-use simplex::fuzz::{FuzzCase, FuzzProgramValues, Mutations, Scenario};
+use simplex::fuzz::{Expect, FuzzCase, FuzzProgramValues, Mutations, Scenario};
 use simplex::simplicityhl::WitnessValues;
 use simplex::simplicityhl::elements::{AssetId, LockTime, OutPoint, Script, Sequence, Txid};
 use simplex::transaction::utxo::UTXO;
@@ -22,6 +22,8 @@ use simplex::transaction::{FinalTransaction, PartialInput, PartialOutput, Progra
 use simplex::utils::hash_script;
 use simplex::{FuzzMode, TestContext};
 
+use contracts::artifacts::account::AccountProgram;
+use contracts::artifacts::account::derived_account::AccountArguments;
 use contracts::artifacts::auth::AuthProgram;
 use contracts::artifacts::auth::derived_auth::{AuthArguments, AuthWitness};
 use contracts::auth::{AuthSpendPath, Branch, build_tree, witness_proof};
@@ -29,7 +31,8 @@ use contracts::auth::{AuthSpendPath, Branch, build_tree, witness_proof};
 use super::common::fuzz::{arb_bytes32, arb_u32, signer_branch};
 use super::fixtures::{MAX_MERGE_UTXOS_COUNT, MAX_SPLIT_UTXOS_COUNT, STORM_EYE_SUPPLY};
 use super::model::{
-    self, AUTH, Bloom, Bytes32, Kind, RESCUE_EXTENSION, Storage, program_storage, storage_slots,
+    self, ACCOUNT, AUTH, Bloom, Bytes32, Kind, RESCUE_EXTENSION, Storage, program_storage,
+    storage_slots,
 };
 
 const STORM_EYE_ASSET: [u8; 32] = [0x5e; 32];
@@ -42,8 +45,16 @@ const RESCUE_LOCKTIME: u32 = 1_000;
 const FEE_ASSET: [u8; 32] = [0xfe; 32];
 const FEE: u64 = 500;
 
+const ACCOUNT_ASSET: [u8; 32] = [0xac; 32];
+const ACCOUNT_AMOUNT: u64 = 1_000;
+
 fn rescue_script() -> Script {
     Script::from(vec![0x51, 0x51])
+}
+
+/// A plain output, outside every covenant.
+fn escape_script() -> Script {
+    Script::from(vec![0x51])
 }
 
 fn change_script() -> Script {
@@ -131,6 +142,27 @@ fn with_outputs(mut transaction: FinalTransaction, outputs: &[(Script, u64)]) ->
     ));
 
     transaction
+}
+
+/// An Account input after the template's inputs, and a plain output that takes its coins.
+/// Returns the transaction and the Account's input.
+fn with_account(mut transaction: FinalTransaction) -> (FinalTransaction, usize) {
+    let input = transaction.n_inputs();
+    let utxo = UTXO::explicit(
+        OutPoint::new(Txid::from_byte_array([0xac; 32]), 0),
+        Script::new(),
+        ACCOUNT_AMOUNT,
+        AssetId::from_byte_array(ACCOUNT_ASSET),
+    );
+
+    transaction.add_input(PartialInput::new(utxo), None);
+    transaction.add_output(PartialOutput::new(
+        escape_script(),
+        ACCOUNT_AMOUNT,
+        AssetId::from_byte_array(ACCOUNT_ASSET),
+    ));
+
+    (transaction, input)
 }
 
 /// `total` in `count` parts, the remainder on the last.
@@ -240,12 +272,70 @@ fn kind_mut(witness: &mut AuthWitness) -> &mut Kind {
     }
 }
 
+/// The covenant spending `inputs`, each taking inclusion to output 0.
+fn add_inclusion(scenario: &mut Scenario, signer: Branch, inputs: &[usize]) {
+    let mut auth = scenario
+        .add::<AuthProgram>(AUTH)
+        .locks(0)
+        .storage_capacity(2)
+        .custom_strategy(authorized_values(signer, arb_u32().prop_map(Either::Left)))
+        .requires_witness(|witness, case| {
+            require_storage(witness, case);
+            *kind_mut(witness) = Either::Left(0);
+        });
+    for &input in inputs {
+        auth = auth.spends(input);
+    }
+}
+
+/// The covenant spending `inputs`, each rescued to output 0.
+fn add_rescue(scenario: &mut Scenario, inputs: &[usize]) {
+    let mut auth = scenario
+        .add::<AuthProgram>(AUTH)
+        .storage_capacity(2)
+        .custom_strategy(rescue_values())
+        .requires_witness(|witness, case| {
+            require_storage(witness, case);
+            if let Either::Right((_, output_index)) = &mut witness.path {
+                *output_index = 0;
+            }
+        });
+    for &input in inputs {
+        auth = auth.spends(input);
+    }
+}
+
+/// An Account on `input`, naming the Storm Eye at input 0 wherever the mutations moved it.
+fn add_account(scenario: &mut Scenario, input: usize) {
+    scenario
+        .add::<AccountProgram>(ACCOUNT)
+        .spends(input)
+        .bind_arguments(|arguments, _| {
+            *arguments = AccountArguments {
+                storm_eye_asset_id: STORM_EYE_ASSET,
+                account_owner_pubkey: [0; 32],
+            }
+        })
+        .bind_witness(|witness, case| {
+            witness.storm_eye_input_index = case.input_index(0) as u32;
+        });
+}
+
 /// Runs `scenario` against the model. `spendable` is false when no case may be accepted.
 fn run(context: &TestContext<FuzzMode>, scenario: Scenario, spendable: bool) {
+    run_spec(context, scenario, model::expected, spendable);
+}
+
+fn run_spec(
+    context: &TestContext<FuzzMode>,
+    scenario: Scenario,
+    spec: fn(&FuzzCase<'_>) -> Expect,
+    spendable: bool,
+) {
     let engine = context
         .engine(scenario)
         .mutations(Mutations::default().layout().everywhere())
-        .spec(model::expected);
+        .spec(spec);
 
     if spendable {
         engine.run();
@@ -262,19 +352,9 @@ fn inclusion_moves_the_whole_storm_eye_to_itself(context: TestContext<FuzzMode>)
         authorized_inputs(&[STORM_EYE_SUPPLY]),
         &[(Script::new(), STORM_EYE_SUPPLY)],
     );
-    let kind = arb_u32().prop_map(Either::Left);
 
     let mut scenario = Scenario::new(transaction);
-    scenario
-        .add::<AuthProgram>(AUTH)
-        .spends(0)
-        .locks(0)
-        .storage_capacity(2)
-        .custom_strategy(authorized_values(signer_branch(&context), kind))
-        .requires_witness(|witness, case| {
-            require_storage(witness, case);
-            *kind_mut(witness) = Either::Left(0);
-        });
+    add_inclusion(&mut scenario, signer_branch(&context), &[0]);
 
     run(&context, scenario, true);
 }
@@ -462,17 +542,80 @@ fn rescue_pays_the_rescue_script_from_the_rescue_height(context: TestContext<Fuz
     );
 
     let mut scenario = Scenario::new(transaction);
-    scenario
-        .add::<AuthProgram>(AUTH)
-        .spends(0)
-        .storage_capacity(2)
-        .custom_strategy(rescue_values())
-        .requires_witness(|witness, case| {
-            require_storage(witness, case);
-            if let Either::Right((_, output_index)) = &mut witness.path {
-                *output_index = 0;
-            }
-        });
+    add_rescue(&mut scenario, &[0]);
 
     run(&context, scenario, true);
+}
+
+// Two Storm Eyes, one output
+
+/// Two Storm Eyes of equal amount name the same covenant output, and a plain output takes
+/// the second one out of the covenant.
+#[simplex::fuzz]
+#[ignore = "auth.simf does not tie the named output to the input, so both inclusions pass"]
+fn two_inclusions_cannot_share_one_output(context: TestContext<FuzzMode>) {
+    let transaction = with_outputs(
+        authorized_inputs(&[STORM_EYE_SUPPLY, STORM_EYE_SUPPLY]),
+        &[
+            (Script::new(), STORM_EYE_SUPPLY),
+            (escape_script(), STORM_EYE_SUPPLY),
+        ],
+    );
+
+    let mut scenario = Scenario::new(transaction);
+    add_inclusion(&mut scenario, signer_branch(&context), &[0, 1]);
+
+    run(&context, scenario, false);
+}
+
+/// As above, on the rescue path, which needs no signature.
+#[simplex::fuzz]
+#[ignore = "auth.simf does not tie the named output to the input, so both rescues pass"]
+fn two_rescues_cannot_share_one_output(context: TestContext<FuzzMode>) {
+    let transaction = with_outputs(
+        rescue_inputs(&[STORM_EYE_SUPPLY, STORM_EYE_SUPPLY]),
+        &[
+            (rescue_script(), STORM_EYE_SUPPLY),
+            (escape_script(), STORM_EYE_SUPPLY),
+        ],
+    );
+
+    let mut scenario = Scenario::new(transaction);
+    add_rescue(&mut scenario, &[0, 1]);
+
+    run(&context, scenario, false);
+}
+
+// Storm Eye and Account in one transaction
+
+/// A liveness check: the Account always names the covenant input, so it moves exactly when
+/// the signed Storm Eye does. Which input it names is not fuzzed.
+#[simplex::fuzz]
+fn account_moves_next_to_a_signed_storm_eye(context: TestContext<FuzzMode>) {
+    let (transaction, account) = with_account(with_outputs(
+        authorized_inputs(&[STORM_EYE_SUPPLY]),
+        &[(Script::new(), STORM_EYE_SUPPLY)],
+    ));
+
+    let mut scenario = Scenario::new(transaction);
+    add_inclusion(&mut scenario, signer_branch(&context), &[0]);
+    add_account(&mut scenario, account);
+
+    run_spec(&context, scenario, model::expected_with_account, true);
+}
+
+/// A rescue spends the Storm Eye without the network, so it cannot authorise the Account.
+#[simplex::fuzz]
+#[ignore = "account.simf accepts any Storm Eye input, and a rescue spends one unsigned"]
+fn account_does_not_move_next_to_a_rescue(context: TestContext<FuzzMode>) {
+    let (transaction, account) = with_account(with_outputs(
+        rescue_inputs(&[STORM_EYE_SUPPLY]),
+        &[(rescue_script(), STORM_EYE_SUPPLY)],
+    ));
+
+    let mut scenario = Scenario::new(transaction);
+    add_rescue(&mut scenario, &[0]);
+    add_account(&mut scenario, account);
+
+    run_spec(&context, scenario, model::expected_with_account, false);
 }

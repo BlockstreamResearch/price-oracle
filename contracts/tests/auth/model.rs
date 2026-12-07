@@ -4,6 +4,7 @@
 use simplex::either::Either;
 use simplex::fuzz::{Expect, FuzzCase, FuzzProgram};
 
+use contracts::artifacts::account::AccountProgram;
 use contracts::artifacts::auth::AuthProgram;
 use contracts::artifacts::auth::derived_auth::AuthWitness;
 use contracts::auth::{Branch, WITNESS_DEPTH, WitnessStep};
@@ -21,8 +22,9 @@ pub type Kind = Either<u32, Either<Either<(Bytes32, u32), (u32, u32)>, Either<u8
 
 pub type Bloom = ([u8; 64], Branch, [WitnessStep; WITNESS_DEPTH]);
 
-/// The name the covenant is added to every scenario with.
+/// The names the covenant and the Account are added to the scenarios with.
 pub const AUTH: &str = "auth";
+pub const ACCOUNT: &str = "account";
 
 /// §1.4.3: a rescue block update moves the rescue height three years of minutes ahead.
 pub const RESCUE_EXTENSION: u32 = 1_576_800;
@@ -39,7 +41,8 @@ pub fn program_storage(auth: &FuzzProgram<'_, AuthProgram>) -> Storage {
     (slots[0], height)
 }
 
-/// The spec of every scenario: the case is accepted iff each covenant input is.
+/// The spec of every scenario: the case is accepted iff each covenant input is and the
+/// Storm Eye value they spend all arrives where their path sends it.
 pub fn expected(case: &FuzzCase<'_>) -> Expect {
     let auth = case.program::<AuthProgram>(AUTH);
     let model = Model {
@@ -47,12 +50,33 @@ pub fn expected(case: &FuzzCase<'_>) -> Expect {
         auth: &auth,
         current: auth.script_hash(),
     };
+    let witness = auth.witness();
+    let destination = model.destination(witness);
 
     if auth
         .inputs()
         .iter()
-        .all(|&input| model.accepts(auth.witness(), input))
+        .all(|&input| model.accepts(witness, input, destination))
+        && model.conserves(destination)
     {
+        Expect::Accept
+    } else {
+        Expect::Reject
+    }
+}
+
+/// The spec of a scenario with an Account input too: the Account may move only when the
+/// input it names is a Storm Eye the network signed for, on paths 1-5.
+pub fn expected_with_account(case: &FuzzCase<'_>) -> Expect {
+    let auth = case.program::<AuthProgram>(AUTH);
+    let account = case.program::<AccountProgram>(ACCOUNT);
+    let storm_eye = account.witness().storm_eye_input_index as usize;
+
+    let signed_storm_eye = auth.inputs().contains(&storm_eye)
+        && case.input_asset(storm_eye) == account.arguments().storm_eye_asset_id
+        && matches!(auth.witness().path, Either::Left(_));
+
+    if expected(case) == Expect::Accept && signed_storm_eye {
         Expect::Accept
     } else {
         Expect::Reject
@@ -68,7 +92,7 @@ struct Model<'c, 'a> {
 impl Model<'_, '_> {
     /// Every path first ties the claimed storage to the script being spent. Paths 1-5 also
     /// need the default signer's branch under the claimed root; the engine signs.
-    fn accepts(&self, witness: &AuthWitness, input: usize) -> bool {
+    fn accepts(&self, witness: &AuthWitness, input: usize, destination: Bytes32) -> bool {
         match witness.path {
             Either::Left((storage, bloom, kind)) => {
                 let (merkle_root, rescue_block_number) = storage;
@@ -76,25 +100,15 @@ impl Model<'_, '_> {
                 self.script_for(storage) == self.current
                     && self.authorizes(merkle_root, &bloom)
                     && match kind {
-                        // 1. inclusion
-                        Either::Left(output_index) => {
-                            self.moves_whole(input, output_index, self.current)
+                        // 1. inclusion, 2. root update
+                        Either::Left(output_index)
+                        | Either::Right(Either::Left(Either::Left((_, output_index)))) => {
+                            self.moves_whole(input, output_index, destination)
                         }
-                        // 2. root update
-                        Either::Right(Either::Left(Either::Left((new_root, output_index)))) => self
-                            .moves_whole(
-                                input,
-                                output_index,
-                                self.script_for((new_root, rescue_block_number)),
-                            ),
                         // 3. rescue block update
                         Either::Right(Either::Left(Either::Right((new_height, output_index)))) => {
                             rescue_block_number.checked_add(RESCUE_EXTENSION) == Some(new_height)
-                                && self.moves_whole(
-                                    input,
-                                    output_index,
-                                    self.script_for((merkle_root, new_height)),
-                                )
+                                && self.moves_whole(input, output_index, destination)
                         }
                         Either::Right(Either::Right(Either::Left(count))) => {
                             self.splits(input, count)
@@ -108,13 +122,49 @@ impl Model<'_, '_> {
             Either::Right((storage, output_index)) => {
                 self.script_for(storage) == self.current
                     && self.case.lock_height() >= storage.1
-                    && self.moves_whole(
-                        input,
-                        output_index,
-                        self.auth.arguments().rescue_output_script_hash,
-                    )
+                    && self.moves_whole(input, output_index, destination)
             }
         }
+    }
+
+    /// The script a path sends the Storm Eye to.
+    fn destination(&self, witness: &AuthWitness) -> Bytes32 {
+        match witness.path {
+            Either::Left(((merkle_root, rescue_block_number), _, kind)) => match kind {
+                Either::Right(Either::Left(Either::Left((new_root, _)))) => {
+                    self.script_for((new_root, rescue_block_number))
+                }
+                Either::Right(Either::Left(Either::Right((new_height, _)))) => {
+                    self.script_for((merkle_root, new_height))
+                }
+                _ => self.current,
+            },
+            Either::Right(_) => self.auth.arguments().rescue_output_script_hash,
+        }
+    }
+
+    /// No output counts for two inputs: the outputs at the destination, in the covenant's
+    /// asset, hold at least what all its inputs spend.
+    fn conserves(&self, destination: Bytes32) -> bool {
+        let inputs = self.auth.inputs();
+        let Some(&first) = inputs.first() else {
+            return true;
+        };
+        let asset = self.case.input_asset(first);
+
+        let spent: u128 = inputs
+            .iter()
+            .map(|&input| u128::from(self.case.input_amount(input)))
+            .sum();
+        let arrived: u128 = (0..self.case.transaction().n_outputs())
+            .filter(|&output| {
+                self.case.output_script_hash(output) == destination
+                    && self.case.output_asset(output) == asset
+            })
+            .map(|output| u128::from(self.case.output_amount(output)))
+            .sum();
+
+        arrived >= spent
     }
 
     fn authorizes(&self, merkle_root: Bytes32, (_, branch, proof): &Bloom) -> bool {
