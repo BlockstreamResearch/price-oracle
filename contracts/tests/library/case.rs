@@ -58,36 +58,18 @@ pub(super) fn proof_in(tree: &MerkleTree, branch: Branch) -> Proof {
 
 // 1. storm_eye::storage
 
-pub(super) fn storage_script_hash(
-    merkle_root: Bytes32,
-    rescue_block_number: u32,
-    expected: Bytes32,
-) -> Case {
+/// Expects what Simplex puts on chain for this test program with the Storm Eye's two
+/// storage slots, which `get_script_hash_for_storage` must rebuild from the current leaf.
+pub(super) fn storage_script_hash(merkle_root: Bytes32, rescue_block_number: u32) -> Case {
+    let mut program = LibraryProgram::new(LibraryArguments {}).with_storage_capacity(2);
+    program.set_storage_at(0, merkle_root);
+    program.set_storage_at(1, rescue_slot(rescue_block_number));
+    let expected = hash_script(&program.get_script_pubkey(&SimplicityNetwork::default_regtest()));
+
     Case::new(FunctionToTest::StorageScriptHash)
         .merkle_root(merkle_root)
         .rescue_block_number(rescue_block_number)
         .expect(expected)
-}
-
-pub(super) fn storage_script_hash_reference(
-    merkle_root: Bytes32,
-    rescue_block_number: u32,
-) -> Case {
-    storage_script_hash(
-        merkle_root,
-        rescue_block_number,
-        storage_script_hash_of(merkle_root, rescue_block_number),
-    )
-}
-
-/// What Simplex puts on chain for this test program with the Storm Eye's two storage
-/// slots, which `get_script_hash_for_storage` must rebuild from the current leaf.
-pub(super) fn storage_script_hash_of(merkle_root: Bytes32, rescue_block_number: u32) -> Bytes32 {
-    let mut program = LibraryProgram::new(LibraryArguments {}).with_storage_capacity(2);
-    program.set_storage_at(0, merkle_root);
-    program.set_storage_at(1, rescue_slot(rescue_block_number));
-
-    hash_script(&program.get_script_pubkey(&SimplicityNetwork::default_regtest()))
 }
 
 // 2. sdk::voucher_verifier::encode_price_feed_data
@@ -98,47 +80,19 @@ pub(super) fn encode_price_feed_data(data: PriceFeedData, expected: Bytes32) -> 
         .expect(expected)
 }
 
-/// The network's encoding, from the `price-feed` crate.
-pub(super) fn encode_price_feed_data_reference(data: PriceFeedData) -> Case {
-    encode_price_feed_data(data, data.to_bytes())
-}
-
 // 3. sdk::voucher_verifier::get_price_message
 
-pub(super) fn price_message(data: PriceFeedData, expected: Bytes32) -> Case {
+/// Expects the message the network signs, from `SignedPrice`.
+pub(super) fn price_message(data: PriceFeedData) -> Case {
     Case::new(FunctionToTest::PriceMessage)
         .price_feed_data(data)
-        .expect(expected)
-}
-
-/// The message the network signs, from `SignedPrice`.
-pub(super) fn price_message_reference(data: PriceFeedData) -> Case {
-    price_message(data, SignedPrice::message_for(&data))
+        .expect(SignedPrice::message_for(&data))
 }
 
 // 4. lib::taproot
 
-pub(super) fn p2tr_script_hash(
-    internal_key: Bytes32,
-    tap_node: Bytes32,
-    expected: Bytes32,
-) -> Case {
-    Case::new(FunctionToTest::P2trScriptHash)
-        .internal_key(internal_key)
-        .tap_node(tap_node)
-        .expect(expected)
-}
-
-pub(super) fn p2tr_script_hash_reference(internal_key: XOnlyPublicKey, tap_node: Bytes32) -> Case {
-    p2tr_script_hash(
-        internal_key.serialize(),
-        tap_node,
-        p2tr_script_hash_of(internal_key, tap_node),
-    )
-}
-
-/// BIP-341: `OP_1 <internal_key + H_TapTweak(internal_key || tap_node)·G>`, hashed.
-pub(super) fn p2tr_script_hash_of(internal_key: XOnlyPublicKey, tap_node: Bytes32) -> Bytes32 {
+/// Expects BIP-341: `OP_1 <internal_key + H_TapTweak(internal_key || tap_node)·G>`, hashed.
+pub(super) fn p2tr_script_hash(internal_key: XOnlyPublicKey, tap_node: Bytes32) -> Case {
     let tweak = TapTweakHash::from_key_and_tweak(
         internal_key,
         Some(TapNodeHash::from_byte_array(tap_node)),
@@ -150,7 +104,10 @@ pub(super) fn p2tr_script_hash_of(internal_key: XOnlyPublicKey, tap_node: Bytes3
     let mut script = vec![0x51, 0x20];
     script.extend(output_key.serialize());
 
-    hash_script(&Script::from(script))
+    Case::new(FunctionToTest::P2trScriptHash)
+        .internal_key(internal_key.serialize())
+        .tap_node(tap_node)
+        .expect(hash_script(&Script::from(script)))
 }
 
 #[derive(Clone, Debug)]

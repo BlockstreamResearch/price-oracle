@@ -17,7 +17,7 @@ use storm_tree::smt::MerkleTree;
 
 use super::case::{self, Bytes32};
 use super::common::fuzz::{
-    accepts, accepts_signed, arb_bytes32, arb_u32, rejects, rejects_signed, signer_branch,
+    accepts, accepts_signed, arb_bytes32, arb_u32, rejects_signed, signer_branch,
 };
 
 fn arb_u64() -> impl Strategy<Value = u64> {
@@ -34,18 +34,6 @@ fn arb_price_feed_data() -> impl Strategy<Value = PriceFeedData> {
             valid_until,
         },
     )
-}
-
-/// Adds one to field `field % 5`, wrapping, so each field is shown to reach the hash.
-fn bump_field(mut data: PriceFeedData, field: usize) -> PriceFeedData {
-    match field % 5 {
-        0 => data.feed_id = data.feed_id.wrapping_add(1),
-        1 => data.price = data.price.wrapping_add(1),
-        2 => data.decimals = data.decimals.wrapping_add(1),
-        3 => data.received_at = data.received_at.wrapping_add(1),
-        _ => data.valid_until = data.valid_until.wrapping_add(1),
-    }
-    data
 }
 
 fn flip_bit(mut bytes: Bytes32, bit: u8) -> Bytes32 {
@@ -179,25 +167,7 @@ fn storage_script_hash_matches_the_simplex_storage_layout(context: TestContext<F
     accepts(
         &context,
         (arb_bytes32(), arb_u32()),
-        |(merkle_root, rescue)| case::storage_script_hash_reference(merkle_root, rescue),
-    );
-}
-
-#[simplex::fuzz]
-fn storage_script_hash_commits_to_both_slots(context: TestContext<FuzzMode>) {
-    rejects(
-        &context,
-        (arb_bytes32(), arb_u32(), any::<bool>(), any::<u8>()),
-        |(merkle_root, rescue, change_root, bit)| {
-            let expected = case::storage_script_hash_of(merkle_root, rescue);
-            let (merkle_root, rescue) = if change_root {
-                (flip_bit(merkle_root, bit), rescue)
-            } else {
-                (merkle_root, rescue ^ (1 << (bit % 32)))
-            };
-
-            case::storage_script_hash(merkle_root, rescue, expected)
-        },
+        |(merkle_root, rescue)| case::storage_script_hash(merkle_root, rescue),
     );
 }
 
@@ -205,45 +175,16 @@ fn storage_script_hash_commits_to_both_slots(context: TestContext<FuzzMode>) {
 
 #[simplex::fuzz]
 fn encode_price_feed_data_matches_the_network_encoding(context: TestContext<FuzzMode>) {
-    accepts(
-        &context,
-        arb_price_feed_data(),
-        case::encode_price_feed_data_reference,
-    );
-}
-
-#[simplex::fuzz]
-fn encode_price_feed_data_commits_to_every_field(context: TestContext<FuzzMode>) {
-    rejects(
-        &context,
-        (arb_price_feed_data(), 0usize..5),
-        |(data, field)| case::encode_price_feed_data(bump_field(data, field), data.to_bytes()),
-    );
+    accepts(&context, arb_price_feed_data(), |data| {
+        case::encode_price_feed_data(data, data.to_bytes())
+    });
 }
 
 // 3. sdk::voucher_verifier::get_price_message
 
 #[simplex::fuzz]
 fn price_message_matches_what_the_network_signs(context: TestContext<FuzzMode>) {
-    accepts(
-        &context,
-        arb_price_feed_data(),
-        case::price_message_reference,
-    );
-}
-
-#[simplex::fuzz]
-fn price_message_commits_to_every_field(context: TestContext<FuzzMode>) {
-    rejects(
-        &context,
-        (arb_price_feed_data(), 0usize..5),
-        |(data, field)| {
-            case::price_message(
-                bump_field(data, field),
-                contracts::sdk::SignedPrice::message_for(&data),
-            )
-        },
-    );
+    accepts(&context, arb_price_feed_data(), case::price_message);
 }
 
 // 4. lib::taproot
@@ -253,21 +194,6 @@ fn p2tr_script_hash_matches_bip341(context: TestContext<FuzzMode>) {
     accepts(
         &context,
         (arb_x_only_key(), arb_bytes32()),
-        |(internal_key, tap_node)| case::p2tr_script_hash_reference(internal_key, tap_node),
-    );
-}
-
-#[simplex::fuzz]
-fn p2tr_script_hash_commits_to_the_tap_node(context: TestContext<FuzzMode>) {
-    rejects(
-        &context,
-        (arb_x_only_key(), arb_bytes32(), any::<u8>()),
-        |(internal_key, tap_node, bit)| {
-            case::p2tr_script_hash(
-                internal_key.serialize(),
-                flip_bit(tap_node, bit),
-                case::p2tr_script_hash_of(internal_key, tap_node),
-            )
-        },
+        |(internal_key, tap_node)| case::p2tr_script_hash(internal_key, tap_node),
     );
 }

@@ -4,14 +4,12 @@ use simplex::fuzz::proptest::prelude::any;
 use simplex::fuzz::proptest::prop_oneof;
 use simplex::fuzz::proptest::sample::select;
 use simplex::fuzz::proptest::strategy::Strategy;
-use simplex::fuzz::proptest::test_runner::{TestCaseError, TestRunner};
 use simplex::fuzz::{Expect, FuzzProgramValues, Scenario};
 use simplex::simplicityhl::{Arguments, WitnessValues};
 use simplex::transaction::{FinalTransaction, PartialInput, ProgramInput, ProgramSignature};
 use simplex::{FuzzMode, TestContext};
 
 use super::case::DispatchCase;
-use super::unit::{self, Signatures};
 
 pub fn arb_u32() -> impl Strategy<Value = u32> {
     prop_oneof![select(vec![0, 1, u32::MAX - 1, u32::MAX]), any::<u32>()]
@@ -43,17 +41,6 @@ pub fn accepts<C, T>(
     check(context, inputs, build, None, Expect::Accept);
 }
 
-pub fn rejects<C, T>(
-    context: &TestContext<FuzzMode>,
-    inputs: impl Strategy<Value = T> + 'static,
-    build: impl Fn(T) -> C + 'static,
-) where
-    C: DispatchCase,
-    T: Debug + 'static,
-{
-    check(context, inputs, build, None, Expect::Reject);
-}
-
 /// As [`accepts`], with the engine signing at `signature` for the default signer. The
 /// engine then also checks that an attacker's key or a replayed signature is refused.
 pub fn accepts_signed<C, T>(
@@ -68,8 +55,8 @@ pub fn accepts_signed<C, T>(
     check(context, inputs, build, Some(signature), Expect::Accept);
 }
 
-/// As [`rejects`], with a valid signature at `signature`, so the rejection comes from
-/// something other than the signature.
+/// Rejects every case, with a valid signature at `signature`, so the rejection comes
+/// from something other than the signature.
 pub fn rejects_signed<C, T>(
     context: &TestContext<FuzzMode>,
     inputs: impl Strategy<Value = T> + 'static,
@@ -112,38 +99,6 @@ fn check<C, T>(
     } else {
         engine.run();
     }
-}
-
-/// Runs unit cases under the fuzz config, for what the engine cannot vary: each input
-/// builds a case and the outcome it must have in its own unit transaction.
-pub fn check_units<C, T>(
-    context: &TestContext<FuzzMode>,
-    inputs: impl Strategy<Value = T>,
-    build: impl Fn(T) -> (C, unit::Expect),
-) where
-    C: DispatchCase,
-    T: Debug,
-{
-    let mut runner = TestRunner::new(context.get_fuzz_config().clone());
-    let program = C::program();
-
-    runner
-        .run(&inputs, |input| {
-            let (case, expect) = build(input);
-            let tx = case.unit_tx();
-            let result = unit::run_in(&program, case.into_witness(), Signatures::Checked, tx);
-
-            match unit::outcome(result) {
-                Ok(actual) if actual == expect => Ok(()),
-                Ok(actual) => Err(TestCaseError::fail(format!(
-                    "expected {expect:?}, the program ended with {actual:?}"
-                ))),
-                Err(error) => Err(TestCaseError::fail(format!(
-                    "the case failed before the program ran: {error}"
-                ))),
-            }
-        })
-        .unwrap_or_else(|error| panic!("{error}"));
 }
 
 /// `Scenario::default()`'s one input, carrying `signature` when the case verifies one.

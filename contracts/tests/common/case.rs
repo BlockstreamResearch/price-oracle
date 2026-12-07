@@ -2,7 +2,7 @@ use simplex::fuzz::FuzzProgramTrait;
 use simplex::program::{Program, ProgramSchema};
 use simplex::simplicityhl::Arguments;
 
-use super::unit::{self, Expect, Signatures, UnitTx};
+use super::unit::{self, Signatures};
 
 /// One call into a program: a test program that picks the function under test by
 /// `FUNCTION_INDEX`, or a contract spent along one of its paths.
@@ -15,11 +15,6 @@ pub trait DispatchCase: Sized + 'static {
 
     fn into_witness(self) -> <Self::Program as ProgramSchema>::Witness;
 
-    /// The unit transaction the case runs in.
-    fn unit_tx(&self) -> UnitTx {
-        UnitTx::default()
-    }
-
     fn program() -> Program {
         let arguments: Arguments = Self::arguments().into();
 
@@ -29,25 +24,12 @@ pub trait DispatchCase: Sized + 'static {
 
     #[track_caller]
     fn accepts(self) {
-        self.check(Signatures::Checked, Expect::Ok);
+        unit::accepts(&Self::program(), self.into_witness(), Signatures::Checked);
     }
 
     /// As [`DispatchCase::accepts`], with every signature check passing.
     #[track_caller]
     fn accepts_unsigned(self) {
-        self.check(Signatures::Skipped, Expect::Ok);
-    }
-
-    #[track_caller]
-    fn check(self, signatures: Signatures, expect: Expect) {
-        let tx = self.unit_tx();
-
-        unit::check_in(
-            &Self::program(),
-            self.into_witness(),
-            signatures,
-            tx,
-            expect,
-        );
+        unit::accepts(&Self::program(), self.into_witness(), Signatures::Skipped);
     }
 }
