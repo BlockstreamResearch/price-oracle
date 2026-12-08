@@ -294,14 +294,25 @@ async fn a_rejected_notice_of_a_broadcast_is_no_refusal_to_sign() {
 }
 
 #[test]
-fn shared_helper_failures_in_user_requests_still_count_as_invalid_proposals() {
+fn shared_helper_failures_in_user_requests_keep_their_refusal_reason() {
     use crate::high_storm::{TransactionHelperError, UserRequestError};
 
-    for helper in [
-        TransactionHelperError::Invalid("required UTXO is unavailable".into()),
-        TransactionHelperError::Pset("missing input".into()),
+    for (helper, reason) in [
+        (
+            TransactionHelperError::Invalid("required UTXO is unavailable".into()),
+            "invalid",
+        ),
+        (
+            TransactionHelperError::Pset("missing input".into()),
+            "invalid",
+        ),
+        // This node's own Elements RPC failing is not the proposer's fault.
+        (
+            TransactionHelperError::Rpc(bitcoincore_rpc::Error::ReturnedError("timeout".into())),
+            "other",
+        ),
     ] {
         let error = HandlerError::UserRequest(UserRequestError::TransactionHelper(helper));
-        assert_eq!(error.refusal_reason(), Some("invalid"));
+        assert_eq!(error.refusal_reason(), Some(reason));
     }
 }
