@@ -2,12 +2,12 @@ import { schnorr, secp256k1 } from "@noble/curves/secp256k1";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { bech32m } from "@scure/base";
+import { HEX_32, assertHex, assertSecureUrl, validateAuthMethod, } from "./checks.js";
 const REQUEST_TAG = "OracleNetworkV1/NetworkUserRequests";
 export const WALLET_REQUEST_SIGNATURE_SCHEME = "bitcoin-signed-message-ecdsa-v1";
 const PRICE_TAG = "OracleNetworkV1/Price";
 const PRICE_VALIDITY_SECONDS = 300n;
 const MAX_STORM_TREE_DEPTH = 17;
-const HEX_32 = /^[0-9a-f]{64}$/i;
 const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/i;
 const UNSPENDABLE_INTERNAL_KEY = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 const NETWORKS = ["liquidv1", "liquidtestnet", "elementsregtest"];
@@ -16,6 +16,16 @@ const NOT_COORDINATOR = "this node is not the coordinator";
 const DEFAULT_TIMEOUT_MS = 15_000;
 /** The longest delay timers keep; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
+const MAX_REQUESTS_PER_BATCH = 100;
+const POLICY_FIELDS = [
+    "operational_fee_sats",
+    "tick_burn_reserve_sats",
+    "issuance_transaction_fee_sats",
+    "min_fee_utxo_confirmations",
+    "finality_confirmations",
+    "tick_lifetime_blocks",
+    "max_unpriced_request_blocks",
+];
 /** A node answer that is not a success, or no answer at all. */
 export class OracleApiError extends Error {
     code;
@@ -28,52 +38,116 @@ export class OracleApiError extends Error {
         this.status = status;
     }
 }
+/**
+ * An Elements RPC failure, with the node's own message when it sent one;
+ * status 0 when the node did not answer.
+ */
+export class ElementsRpcError extends Error {
+    status;
+    /** The JSON-RPC error code, such as -5 for an unknown transaction. */
+    code;
+    constructor(message, status, code, options) {
+        super(message, options);
+        this.name = "ElementsRpcError";
+        this.status = status;
+        this.code = code;
+    }
+}
+/** An Esplora answer that is not a success, or no answer (status 0). */
+export class EsploraError extends Error {
+    status;
+    constructor(message, status, options) {
+        super(message, options);
+        this.name = "EsploraError";
+        this.status = status;
+    }
+}
 function isOracleNetwork(value) {
     return NETWORKS.includes(value);
 }
 export class ElementsRpcClient {
     #options;
+    #timeoutMs;
+    #scanTimeoutMs;
     #requestId = 0;
     constructor(options) {
+        const { timeoutMs = DEFAULT_TIMEOUT_MS, scanTimeoutMs = 300_000 } = options;
+        assertTimeoutMs(timeoutMs, "timeoutMs");
+        assertTimeoutMs(scanTimeoutMs, "scanTimeoutMs");
         this.#options = options;
+        this.#timeoutMs = timeoutMs;
+        this.#scanTimeoutMs = scanTimeoutMs;
     }
-    async call(method, params = []) {
+    call(method, params = []) {
+        return this.#call(method, params, this.#timeoutMs);
+    }
+    async #call(method, params, timeoutMs) {
         const headers = new Headers({ "content-type": "application/json" });
         if (this.#options.username !== undefined) {
             const credentials = `${this.#options.username}:${this.#options.password ?? ""}`;
             headers.set("authorization", `Basic ${btoa(credentials)}`);
         }
         const fetcher = this.#options.fetch ?? globalThis.fetch;
-        const response = await fetcher(this.#options.url, {
-            method: "POST",
-            headers,
-            body: JSON.stringify({
-                jsonrpc: "2.0",
-                id: ++this.#requestId,
-                method,
-                params,
-            }),
-        });
-        if (!response.ok) {
-            throw new Error(`Elements RPC returned HTTP ${response.status}`);
+        let response;
+        let text;
+        try {
+            ({ response, text } = await fetchText(fetcher, this.#options.url, {
+                method: "POST",
+                headers,
+                body: JSON.stringify({
+                    jsonrpc: "2.0",
+                    id: ++this.#requestId,
+                    method,
+                    params,
+                }),
+            }, timeoutMs));
         }
-        const body = (await response.json());
-        if (body.error) {
-            throw new Error(body.error.message);
+        catch (error) {
+            if (error instanceof RequestTimeout)
+                throw new ElementsRpcError(`Elements RPC did not answer within ${timeoutMs} ms`, 0, undefined, { cause: error });
+            throw new ElementsRpcError(`Elements RPC could not be reached: ${errorMessage(error)}`, 0, undefined, { cause: error });
         }
+        // The node reports a failed call in the body of an HTTP error, so the
+        // body is read before the status is judged.
+        const body = parseJson(text);
+        if (body?.error)
+            throw new ElementsRpcError(body.error.message ?? `Elements RPC returned HTTP ${response.status}`, response.status, body.error.code);
+        if (!response.ok || body === undefined)
+            throw new ElementsRpcError(response.ok
+                ? "Elements RPC returned a response that is not JSON"
+                : `Elements RPC returned HTTP ${response.status}`, response.status);
         return body.result;
+    }
+    async getUnspentOutput(txid, vout) {
+        assertOutpoint(txid, vout);
+        const utxo = await this.call("gettxout", [txid, vout, true]);
+        if (!utxo)
+            return null;
+        return {
+            confirmations: utxo.confirmations,
+            scriptPubKey: utxo.scriptPubKey.hex,
+            ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
+            ...(utxo.value === undefined
+                ? {}
+                : { amountSats: Math.round(utxo.value * 100_000_000) }),
+        };
     }
     async getScriptUtxos(scriptPubKey) {
         assertHex(scriptPubKey, "scriptPubKey");
-        const result = await this.call("scantxoutset", ["start", [{ desc: `raw(${scriptPubKey})` }]]);
-        return result.unspents.map((utxo) => ({
-            txid: utxo.txid,
-            vout: utxo.vout,
-            scriptPubKey: utxo.scriptPubKey,
-            amountSats: Math.round(utxo.amount * 100_000_000),
-            ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
-            ...(utxo.height === undefined ? {} : { height: utxo.height }),
-        }));
+        const result = await this.#call("scantxoutset", ["start", [{ desc: `raw(${scriptPubKey})` }]], this.#scanTimeoutMs);
+        // A confidential output has no amount to report, as with Esplora.
+        return result.unspents.flatMap((utxo) => typeof utxo.amount === "number" && Number.isFinite(utxo.amount)
+            ? [
+                {
+                    txid: utxo.txid,
+                    vout: utxo.vout,
+                    scriptPubKey: utxo.scriptPubKey,
+                    amountSats: Math.round(utxo.amount * 100_000_000),
+                    ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
+                    ...(utxo.height === undefined ? {} : { height: utxo.height }),
+                },
+            ]
+            : []);
     }
     async getTransactionConfirmations(txid) {
         if (!HEX_32.test(txid)) {
@@ -92,6 +166,103 @@ export class ElementsRpcClient {
             params.push(0.1, maxBurnSats / 100_000_000);
         }
         return this.call("sendrawtransaction", params);
+    }
+}
+export class EsploraClient {
+    #url;
+    #fetch;
+    #timeoutMs;
+    constructor(url, options = {}) {
+        const { fetch: fetcher = globalThis.fetch, timeoutMs = DEFAULT_TIMEOUT_MS, } = typeof options === "function" ? { fetch: options } : options;
+        assertSecureUrl(url, "Esplora URL");
+        assertTimeoutMs(timeoutMs, "timeoutMs");
+        this.#url = url.replace(/\/$/, "");
+        this.#fetch = fetcher.bind(globalThis);
+        this.#timeoutMs = timeoutMs;
+    }
+    /**
+     * Confirmed, explicit outputs, as Elements RPC lists them: an unconfirmed
+     * one cannot pay a request yet, and a confidential one has no amount to report.
+     */
+    async getScriptUtxos(scriptPubKey) {
+        assertHex(scriptPubKey, "scriptPubKey");
+        const scriptHash = bytesToHex(sha256(hexToBytes(scriptPubKey)));
+        const utxos = await this.#json(`/scripthash/${scriptHash}/utxo`);
+        if (!Array.isArray(utxos))
+            throw new EsploraError("Esplora returned an invalid UTXO list", 200);
+        return utxos.flatMap((utxo) => Number.isSafeInteger(utxo.value) &&
+            utxo.status?.confirmed === true &&
+            Number.isSafeInteger(utxo.status.block_height)
+            ? [
+                {
+                    txid: utxo.txid,
+                    vout: utxo.vout,
+                    scriptPubKey: scriptPubKey.toLowerCase(),
+                    amountSats: utxo.value,
+                    ...(utxo.asset === undefined ? {} : { asset: utxo.asset }),
+                    height: utxo.status.block_height,
+                },
+            ]
+            : []);
+    }
+    async getUnspentOutput(txid, vout) {
+        assertOutpoint(txid, vout);
+        const [transaction, outspend] = await Promise.all([
+            this.#json(`/tx/${txid}`, true),
+            this.#json(`/tx/${txid}/outspend/${vout}`, true),
+        ]);
+        const output = transaction?.vout?.[vout];
+        // Anything but a plain "not spent" reads as spent.
+        if (!transaction || !output || outspend?.spent !== false)
+            return null;
+        if (typeof output.scriptpubkey !== "string")
+            throw new EsploraError("Esplora returned an invalid output", 200);
+        return {
+            confirmations: await this.#confirmations(transaction.status),
+            scriptPubKey: output.scriptpubkey,
+            ...(output.asset === undefined ? {} : { asset: output.asset }),
+            ...(output.value === undefined ? {} : { amountSats: output.value }),
+        };
+    }
+    async getTransactionConfirmations(txid) {
+        if (!HEX_32.test(txid)) {
+            throw new Error("txid must be 32-byte hex");
+        }
+        const status = await this.#json(`/tx/${txid}/status`, true);
+        return status ? this.#confirmations(status) : 0;
+    }
+    async #confirmations(status) {
+        if (!status?.confirmed)
+            return 0;
+        const tip = await this.#json("/blocks/tip/height");
+        if (!Number.isSafeInteger(tip) ||
+            !Number.isSafeInteger(status.block_height))
+            throw new EsploraError("Esplora returned an invalid block height", 200);
+        // A tip read from a backend lagging behind the transaction counts as none.
+        return Math.max(0, tip - status.block_height + 1);
+    }
+    async #json(path, optional = false) {
+        let response;
+        let text;
+        try {
+            ({ response, text } = await fetchText(this.#fetch, `${this.#url}${path}`, 
+            // Esplora lets an unspent output's answer be cached for a while, and
+            // a spend inside that while must not read as unspent.
+            { redirect: "error", cache: "no-store" }, this.#timeoutMs));
+        }
+        catch (error) {
+            if (error instanceof RequestTimeout)
+                throw new EsploraError(`Esplora did not answer within ${this.#timeoutMs} ms`, 0, { cause: error });
+            throw new EsploraError(`Esplora could not be reached: ${errorMessage(error)}`, 0, { cause: error });
+        }
+        if (optional && response.status === 404)
+            return null;
+        if (!response.ok)
+            throw new EsploraError(`Esplora returned HTTP ${response.status}${text ? `: ${text.slice(0, 200)}` : ""}`, response.status);
+        const body = parseJson(text);
+        if (body === undefined)
+            throw new EsploraError("Esplora returned a response that is not JSON", response.status);
+        return body;
     }
 }
 export class PriceOracleClient {
@@ -166,6 +337,20 @@ export class PriceOracleClient {
             tick_asset_id: info.tick_asset_id.toLowerCase(),
             oracle_verifier_asset_id: info.oracle_verifier_asset_id.toLowerCase(),
         };
+    }
+    /**
+     * Read what a batch costs and how long the network holds its results, as
+     * the answering node is configured. Every signer validates a round against
+     * its own fees and Tick lifetime, so the members share those.
+     */
+    async getPolicy() {
+        const policy = await this.#json("/users/policy");
+        for (const field of POLICY_FIELDS) {
+            const value = policy?.[field];
+            if (!Number.isSafeInteger(value) || value < 0)
+                throw new Error(`coordinator policy ${field} must be a non-negative integer`);
+        }
+        return Object.fromEntries(POLICY_FIELDS.map((field) => [field, policy[field]]));
     }
     async getAccount(publicKey, verification) {
         assertXOnlyPublicKey(publicKey);
@@ -316,6 +501,29 @@ export class PriceOracleClient {
             throw new OracleApiError("coordinator returned a response that is not JSON", "invalid_response", response.status);
         return body;
     }
+}
+/**
+ * What a batch of `requests` needs in its fee UTXOs and what issuing it
+ * takes. The rest returns to the Account as change, which the network holds
+ * as the burn reserve of what the batch issued.
+ */
+export function estimateRequestFee(policy, requests) {
+    const count = typeof requests === "number" ? requests : requests.requests.length;
+    if (!Number.isInteger(count) || count < 1 || count > MAX_REQUESTS_PER_BATCH)
+        throw new Error(`a batch holds 1 to ${MAX_REQUESTS_PER_BATCH} requests`);
+    // Each value on its own: a negative fee can still give a positive total.
+    for (const value of [
+        policy.operational_fee_sats,
+        policy.tick_burn_reserve_sats,
+        policy.issuance_transaction_fee_sats,
+    ])
+        if (!Number.isSafeInteger(value) || value < 0)
+            throw new Error("fee policy must hold non-negative integers");
+    const charged = policy.operational_fee_sats * count + policy.issuance_transaction_fee_sats;
+    const required = charged + policy.tick_burn_reserve_sats * count;
+    if (!Number.isSafeInteger(required) || required < 0)
+        throw new Error("fee policy must hold non-negative integers");
+    return { required, charged };
 }
 /** Derive an Account and Tick from independently trusted contract leaves and asset IDs. */
 export function deriveAccount(verification) {
@@ -512,46 +720,61 @@ export function decodePriceData(priceData) {
  */
 export function verifySignedPriceData(details, verification) {
     try {
-        if (!HEX_32.test(verification.stormTreeRoot))
-            return false;
-        assertFeedId(verification.feedId);
-        assertFeedId(verification.decimals);
         if (typeof verification.now !== "bigint" || verification.now < 0n)
             return false;
+        const price = authenticatedPrice(details, verification);
+        return (price !== null &&
+            price.receivedAt <= verification.now &&
+            verification.now < price.validUntil);
+    }
+    catch {
+        return false;
+    }
+}
+/**
+ * The rate, when a member of the trusted Storm Tree signed it for the expected
+ * feed and decimals; null otherwise. The time it is read at is the caller's.
+ */
+function authenticatedPrice(details, verification) {
+    try {
+        if (!HEX_32.test(verification.stormTreeRoot))
+            return null;
+        assertFeedId(verification.feedId);
+        assertFeedId(verification.decimals);
         const price = decodePriceData(details.price_data);
         if (price.feedId !== verification.feedId ||
             price.decimals !== verification.decimals ||
-            price.receivedAt > verification.now ||
-            price.validUntil <= verification.now ||
             price.validUntil <= price.receivedAt ||
             price.validUntil - price.receivedAt > PRICE_VALIDITY_SECONDS)
-            return false;
+            return null;
         const { signature, branch, proof } = details.storm_tree_bloom;
         if (!HEX_32.test(branch) ||
             !/^[0-9a-f]{128}$/i.test(signature) ||
             !Array.isArray(proof) ||
             proof.length < 1 ||
             proof.length > MAX_STORM_TREE_DEPTH)
-            return false;
+            return null;
         let root = sha256(new Uint8Array([...hexToBytes(branch), 0x01]));
         for (const sibling of proof) {
             if (typeof sibling.right !== "boolean" || !HEX_32.test(sibling.hash))
-                return false;
+                return null;
             const hash = hexToBytes(sibling.hash);
             root = sha256(new Uint8Array(sibling.right ? [...hash, ...root] : [...root, ...hash]));
         }
         if (bytesToHex(root) !== verification.stormTreeRoot.toLowerCase())
-            return false;
+            return null;
         const tagHash = sha256(utf8ToBytes(PRICE_TAG));
         const message = sha256(new Uint8Array([
             ...tagHash,
             ...tagHash,
             ...hexToBytes(details.price_data),
         ]));
-        return schnorr.verify(hexToBytes(signature), message, hexToBytes(branch));
+        return schnorr.verify(hexToBytes(signature), message, hexToBytes(branch))
+            ? price
+            : null;
     }
     catch {
-        return false;
+        return null;
     }
 }
 export function parseExecutedTick(status) {
@@ -599,46 +822,51 @@ export function parseExecutedSignedPrice(status, verification) {
         signedPrice,
     };
 }
-/** Check a finalized price and its confirmed, unspent Verifier via independent RPC. */
-export async function verifyExecutedSignedPrice(status, verification, elements) {
-    if (!HEX_32.test(verification.verifierAssetId) ||
-        !HEX_32.test(verification.verifierTapleafHash))
-        throw new Error("trusted Verifier asset and tapleaf hash must be 32-byte hex");
+/** Check a finalized price and its confirmed, unspent Verifier via an independent chain source. */
+export async function verifyExecutedSignedPrice(status, verification, chain) {
+    assertVerifierContext(verification);
     const executed = parseExecutedSignedPrice(status, verification);
     if (!executed)
         return null;
-    const branch = executed.signedPrice.storm_tree_bloom.branch;
-    const scriptPubKey = elementsTaprootScript(branch, verification.verifierTapleafHash);
-    await assertUnspentOutput(elements, executed.txid, executed.verifierVout, { asset: verification.verifierAssetId, amountSats: 1, scriptPubKey }, "Verifier");
+    await assertIssuedVerifier(executed, verification, chain);
     return executed;
+}
+function assertTickContext(verification) {
+    if (!HEX_32.test(verification.tickAssetId) ||
+        !HEX_32.test(verification.tickTapleafHash))
+        throw new Error("trusted Tick asset and tapleaf hash must be 32-byte hex");
+}
+function assertVerifierContext(verification) {
+    if (!HEX_32.test(verification.verifierAssetId) ||
+        !HEX_32.test(verification.verifierTapleafHash))
+        throw new Error("trusted Verifier asset and tapleaf hash must be 32-byte hex");
+}
+/** One unit of the Verifier asset, confirmed, unspent and locked to the signing branch. */
+async function assertIssuedVerifier(executed, verification, chain) {
+    const scriptPubKey = elementsTaprootScript(executed.signedPrice.storm_tree_bloom.branch, verification.verifierTapleafHash);
+    await assertUnspentOutput(chain, executed.txid, executed.verifierVout, { asset: verification.verifierAssetId, amountSats: 1, scriptPubKey }, "Verifier");
 }
 /**
  * Hold an output, read from the chain, against what the trusted context says
  * it must be: confirmed, unspent, explicit, and of this asset, amount and script.
  */
-async function assertUnspentOutput(elements, txid, vout, expected, name) {
-    const utxo = await elements.call("gettxout", [
-        txid,
-        vout,
-        true,
-    ]);
+async function assertUnspentOutput(chain, txid, vout, expected, name) {
+    const utxo = await chain.getUnspentOutput(txid, vout);
     if (!utxo ||
         !Number.isSafeInteger(utxo.confirmations) ||
         utxo.confirmations < 1 ||
         utxo.asset?.toLowerCase() !== expected.asset.toLowerCase() ||
-        typeof utxo.value !== "number" ||
-        Math.round(utxo.value * 100_000_000) !== expected.amountSats ||
-        utxo.scriptPubKey?.hex?.toLowerCase() !== expected.scriptPubKey)
+        utxo.amountSats !== expected.amountSats ||
+        utxo.scriptPubKey?.toLowerCase() !== expected.scriptPubKey)
         throw new Error(`confirmed unspent ${name} does not match the trusted context`);
 }
 /**
- * Check a finalized Tick via independent RPC: confirmed, unspent, in the Tick
- * asset, locked by the trusted voucher leaf, and carrying the reported time.
+ * Check a finalized Tick via an independent chain source: confirmed, unspent,
+ * in the Tick asset, locked by the trusted voucher leaf, and carrying the
+ * reported time.
  */
-export async function verifyExecutedTick(status, verification, elements) {
-    if (!HEX_32.test(verification.tickAssetId) ||
-        !HEX_32.test(verification.tickTapleafHash))
-        throw new Error("trusted Tick asset and tapleaf hash must be 32-byte hex");
+export async function verifyExecutedTick(status, verification, chain) {
+    assertTickContext(verification);
     const executed = executedResult(status, "tick-utxo", "Tick");
     if (!executed)
         return null;
@@ -646,7 +874,7 @@ export async function verifyExecutedTick(status, verification, elements) {
     if (!Number.isSafeInteger(timestamp) || timestamp <= 0)
         throw new Error("invalid Tick timestamp");
     const scriptPubKey = elementsTaprootScript(UNSPENDABLE_INTERNAL_KEY, verification.tickTapleafHash);
-    await assertUnspentOutput(elements, executed.txid, executed.result.vout, {
+    await assertUnspentOutput(chain, executed.txid, executed.result.vout, {
         asset: verification.tickAssetId,
         amountSats: timestamp,
         scriptPubKey,
@@ -658,6 +886,37 @@ export async function verifyExecutedTick(status, verification, elements) {
         timestamp,
         scriptPubKey,
     };
+}
+/**
+ * Check the Tick and the Verifier one batch issued, as a contract spending
+ * them together does: each is the confirmed, unspent output its covenant
+ * expects, a current member signed the rate, and the rate is still valid at
+ * the time the Tick carries. No clock is read: the pair is held against the
+ * Tick's time alone, which is what `verify_tick_with_price` enforces.
+ */
+export async function verifyExecutedTickWithPrice(status, verification, chain) {
+    assertVerifierContext(verification);
+    assertTickContext(verification);
+    const executed = executedResult(status, "signed-price-data", "Verifier");
+    if (!executed)
+        return null;
+    // The signature is checked before the chain is asked about either output.
+    const signedPrice = JSON.parse(executed.result.payload);
+    const price = authenticatedPrice(signedPrice, verification);
+    if (!price)
+        throw new Error("oracle price does not verify against the trusted context");
+    const tick = await verifyExecutedTick(status, verification, chain);
+    if (!tick)
+        return null;
+    if (BigInt(tick.timestamp) >= price.validUntil)
+        throw new Error("oracle price is not valid at the time of its Tick");
+    const verifier = {
+        txid: executed.txid,
+        verifierVout: executed.result.vout,
+        signedPrice,
+    };
+    await assertIssuedVerifier(verifier, verification, chain);
+    return { ...verifier, tick, price };
 }
 function elementsTaprootScript(internalPublicKey, tapleafHash) {
     const tagHash = sha256(utf8ToBytes("TapTweak/elements"));
@@ -712,9 +971,12 @@ export function createTickSpendPlan(tick, resolution) {
 }
 /** Why a wait ended before the request was final. */
 function stillWaiting(status, timeoutMs) {
-    return new Error(status === undefined
-        ? `user request status was not read within ${timeoutMs} ms`
-        : `user request is still ${status.status} after ${timeoutMs} ms`);
+    if (status === undefined)
+        return new Error(`user request status was not read within ${timeoutMs} ms`);
+    const feed = status.waiting?.reason === "price"
+        ? `, waiting for a rate of feed ${status.waiting.price_feed_id}`
+        : "";
+    return new Error(`user request is still ${status.status} after ${timeoutMs} ms${feed}`);
 }
 /** A failure that asking again, or asking another node, may get past. */
 function isTransient(error) {
@@ -753,6 +1015,9 @@ async function fetchText(fetcher, url, init, timeoutMs, signal) {
         signal?.removeEventListener("abort", forward);
     }
 }
+function errorMessage(error) {
+    return error instanceof Error ? error.message : String(error);
+}
 /** A request or wait limit: positive milliseconds a timer keeps, or `Infinity`. */
 function assertTimeoutMs(value, name) {
     if (!(value === Infinity || (value > 0 && value <= MAX_TIMER_MS)))
@@ -779,15 +1044,6 @@ function sleep(milliseconds, signal) {
         signal?.addEventListener("abort", abort, { once: true });
     });
 }
-function validateAuthMethod(method) {
-    if (method.kind === "scriptPubKey-auth") {
-        assertHex(method.auth_data, "authentication scriptPubKey");
-        return;
-    }
-    if (!HEX_32.test(method.auth_data)) {
-        throw new Error(`${method.kind} auth data must be 32-byte hex`);
-    }
-}
 function assertPrivateKey(privateKey) {
     if (!HEX_32.test(privateKey)) {
         throw new Error("private key must be 32-byte hex");
@@ -800,11 +1056,12 @@ function assertXOnlyPublicKey(publicKey) {
     }
     schnorr.utils.lift_x(BigInt(`0x${publicKey}`));
 }
-function assertSecureUrl(value, name) {
-    const url = new URL(value);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
-        throw new Error(`${name} must use HTTPS (HTTP is loopback-only)`);
+function assertOutpoint(txid, vout) {
+    if (!HEX_32.test(txid) ||
+        !Number.isInteger(vout) ||
+        vout < 0 ||
+        vout > 0xffffffff)
+        throw new Error("outpoint must be a 32-byte hex txid and an output index");
 }
 function oracleErrorCode(status, message) {
     if (status === 503)
@@ -830,12 +1087,5 @@ function parseJson(text) {
     }
     catch {
         return undefined;
-    }
-}
-function assertHex(value, name) {
-    if (value.length === 0 ||
-        value.length % 2 !== 0 ||
-        !/^[0-9a-f]+$/i.test(value)) {
-        throw new Error(`${name} must be hex`);
     }
 }

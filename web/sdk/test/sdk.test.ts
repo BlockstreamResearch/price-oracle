@@ -5,9 +5,13 @@ import { bytesToHex, hexToBytes } from "@noble/hashes/utils";
 
 import {
   ElementsRpcClient,
+  ElementsRpcError,
+  EsploraClient,
+  EsploraError,
   OracleApiError,
   PriceOracleClient,
   deriveAccount,
+  estimateRequestFee,
   createSignedPriceRequest,
   createTickRequest,
   createWalletTickRequest,
@@ -22,7 +26,10 @@ import {
   verifySignedPriceData,
   verifyExecutedSignedPrice,
   verifyExecutedTick,
+  verifyExecutedTickWithPrice,
   type AccountVerification,
+  type ChainClient,
+  type ChainOutput,
   type NetworkVerification,
 } from "../src";
 
@@ -1566,5 +1573,577 @@ describe("Price Oracle SDK", () => {
     expect(
       () => new PriceOracleClient(["https://a.test", "http://b.test"]),
     ).toThrow("HTTPS");
+  });
+
+  test("reads the request policy and prices a batch by it", async () => {
+    const policy = {
+      operational_fee_sats: 1000,
+      tick_burn_reserve_sats: 700,
+      issuance_transaction_fee_sats: 300,
+      min_fee_utxo_confirmations: 1,
+      finality_confirmations: 2,
+      tick_lifetime_blocks: 60,
+      max_unpriced_request_blocks: 10,
+    };
+    let response: unknown = { ...policy, something_new: 1 };
+    const client = new PriceOracleClient(
+      "https://coordinator.test",
+      async (request) => {
+        expect(request).toBe("https://coordinator.test/users/policy");
+        return Response.json(response);
+      },
+    );
+    // Only the fields the SDK knows are handed on.
+    expect(await client.getPolicy()).toEqual(policy);
+
+    for (const broken of [
+      { ...policy, operational_fee_sats: "1000" },
+      { ...policy, tick_burn_reserve_sats: -1 },
+      { ...policy, finality_confirmations: 1.5 },
+      { ...policy, tick_lifetime_blocks: undefined },
+      null,
+    ]) {
+      response = broken;
+      await expect(client.getPolicy()).rejects.toThrow("coordinator policy");
+    }
+
+    // The node's own rule: fee and reserve per request, one transaction fee.
+    expect(estimateRequestFee(policy, 1)).toEqual({
+      required: 2000,
+      charged: 1300,
+    });
+    expect(estimateRequestFee(policy, 3)).toEqual({
+      required: 5400,
+      charged: 3300,
+    });
+    const paired = createSignedPriceRequest(
+      PRIVATE_KEY,
+      [`${"01".repeat(32)}:0`],
+      4,
+      undefined,
+      { withTick: true },
+    );
+    expect(estimateRequestFee(policy, paired)).toEqual(
+      estimateRequestFee(policy, 2),
+    );
+    // A full batch is accepted, one more is not.
+    expect(estimateRequestFee(policy, 100)).toEqual({
+      required: 170300,
+      charged: 100300,
+    });
+    for (const count of [0, 101, 1.5, Number.NaN])
+      expect(() => estimateRequestFee(policy, count)).toThrow("1 to 100");
+    // A policy whose fees overflow exact arithmetic gives no estimate.
+    expect(() =>
+      estimateRequestFee(
+        { ...policy, tick_burn_reserve_sats: Number.MAX_SAFE_INTEGER },
+        2,
+      ),
+    ).toThrow("fee policy");
+    // Nor one with a negative or fractional fee, whatever the total.
+    for (const operational_fee_sats of [-100, 0.5, Number.NaN])
+      expect(() =>
+        estimateRequestFee({ ...policy, operational_fee_sats }, 1),
+      ).toThrow("fee policy");
+  });
+
+  test("says what a request still pending at the timeout waits for", async () => {
+    const hash = "ab".repeat(32);
+    const client = (waiting: object) =>
+      new PriceOracleClient("https://coordinator.test", async () =>
+        Response.json({ status: "pending", payload: null, waiting }),
+      );
+    const options = { intervalMs: 1, timeoutMs: 5 };
+
+    const seen: unknown[] = [];
+    await expect(
+      client({
+        reason: "price",
+        price_feed_id: 9,
+        blocks: 4,
+        fails_after_blocks: 10,
+      }).waitForTickRequest(hash, {
+        ...options,
+        onStatus: ({ waiting }) => seen.push(waiting?.blocks),
+      }),
+    ).rejects.toThrow("still pending after 5 ms, waiting for a rate of feed 9");
+    expect(seen[0]).toBe(4);
+    // Waiting for a round names no feed, even when the request has one.
+    for (const waiting of [
+      { reason: "round", blocks: 1 },
+      { reason: "round", price_feed_id: 9, blocks: 1, fails_after_blocks: 10 },
+    ])
+      await expect(
+        client(waiting).waitForTickRequest(hash, options),
+      ).rejects.toThrow(/still pending after 5 ms$/);
+  });
+
+  test("hands on the reason an Elements node gives for a failed call", async () => {
+    const rpc = (response: () => Response) =>
+      new ElementsRpcClient({
+        url: "http://127.0.0.1:18884",
+        fetch: async () => response(),
+      });
+    const failed = (await rpc(() =>
+      Response.json(
+        {
+          result: null,
+          error: {
+            code: -5,
+            message: "No such mempool or blockchain transaction",
+          },
+        },
+        { status: 500 },
+      ),
+    )
+      .getTransactionConfirmations("ab".repeat(32))
+      .catch((error) => error)) as ElementsRpcError;
+    expect(failed).toBeInstanceOf(ElementsRpcError);
+    expect([failed.message, failed.code, failed.status]).toEqual([
+      "No such mempool or blockchain transaction",
+      -5,
+      500,
+    ]);
+
+    const refused = (await rpc(() => new Response("", { status: 401 }))
+      .call("getblockcount")
+      .catch((error) => error)) as ElementsRpcError;
+    expect([refused.message, refused.code, refused.status]).toEqual([
+      "Elements RPC returned HTTP 401",
+      undefined,
+      401,
+    ]);
+    await expect(
+      rpc(() => new Response("not json")).call("getblockcount"),
+    ).rejects.toThrow("not JSON");
+
+    // No answer at all is an `ElementsRpcError` too, with status 0.
+    const cause = new TypeError("fetch failed");
+    const unreachable = (await new ElementsRpcClient({
+      url: "http://127.0.0.1:18884",
+      fetch: () => Promise.reject(cause),
+    })
+      .call("getblockcount")
+      .catch((error) => error)) as ElementsRpcError;
+    expect(unreachable).toBeInstanceOf(ElementsRpcError);
+    expect(unreachable).toMatchObject({
+      status: 0,
+      message: "Elements RPC could not be reached: fetch failed",
+    });
+    expect(unreachable.cause).toBe(cause);
+  });
+
+  test("gives a chain endpoint a limited time to answer", async () => {
+    const silent = (): Promise<Response> => new Promise(() => {});
+    const esplora = new EsploraClient("https://esplora.test", {
+      fetch: silent,
+      timeoutMs: 20,
+    });
+    const elements = new ElementsRpcClient({
+      url: "https://rpc.test",
+      fetch: silent,
+      timeoutMs: 20,
+    });
+
+    const late = await esplora
+      .getScriptUtxos(ACCOUNT.script_pubkey)
+      .catch((error) => error);
+    expect(late).toBeInstanceOf(EsploraError);
+    expect(late).toMatchObject({
+      status: 0,
+      message: "Esplora did not answer within 20 ms",
+    });
+    const rpc = await elements.call("getblockcount").catch((error) => error);
+    expect(rpc).toBeInstanceOf(ElementsRpcError);
+    expect(rpc).toMatchObject({
+      status: 0,
+      message: "Elements RPC did not answer within 20 ms",
+    });
+    // The README promises the underlying failure as `cause` here too.
+    for (const error of [late, rpc])
+      expect(error.cause).toMatchObject({
+        message: "no answer within 20 ms",
+      });
+
+    // A scan of the UTXO set has a longer budget of its own.
+    const slow = (): Promise<Response> =>
+      new Promise((resolve) =>
+        setTimeout(
+          () => resolve(Response.json({ result: { unspents: [] } })),
+          40,
+        ),
+      );
+    const scanning = new ElementsRpcClient({
+      url: "https://rpc.test",
+      fetch: slow,
+      timeoutMs: 20,
+    });
+    expect(await scanning.getScriptUtxos(ACCOUNT.script_pubkey)).toEqual([]);
+    await expect(scanning.call("getblockcount")).rejects.toThrow(
+      "did not answer within 20 ms",
+    );
+    await expect(
+      new ElementsRpcClient({
+        url: "https://rpc.test",
+        fetch: slow,
+        scanTimeoutMs: 20,
+      }).getScriptUtxos(ACCOUNT.script_pubkey),
+    ).rejects.toThrow("Elements RPC did not answer within 20 ms");
+    // `Infinity` lifts a limit rather than firing at once.
+    expect(
+      await new ElementsRpcClient({
+        url: "https://rpc.test",
+        fetch: slow,
+        timeoutMs: Infinity,
+      }).call("getblockcount"),
+    ).toEqual({ unspents: [] });
+
+    // No answer at all is an `EsploraError` too, with status 0.
+    const cause = new TypeError("Failed to fetch");
+    const unreachable = await new EsploraClient("https://esplora.test", () =>
+      Promise.reject(cause),
+    )
+      .getScriptUtxos(ACCOUNT.script_pubkey)
+      .catch((error) => error);
+    expect(unreachable).toBeInstanceOf(EsploraError);
+    expect(unreachable).toMatchObject({
+      status: 0,
+      message: "Esplora could not be reached: Failed to fetch",
+    });
+    expect(unreachable.cause).toBe(cause);
+
+    for (const timeoutMs of [0, -1, Number.NaN, 2 ** 31]) {
+      expect(
+        () => new EsploraClient("https://esplora.test", { timeoutMs }),
+      ).toThrow("timeoutMs");
+      expect(
+        () => new ElementsRpcClient({ url: "https://rpc.test", timeoutMs }),
+      ).toThrow("timeoutMs");
+    }
+    expect(
+      () =>
+        new ElementsRpcClient({ url: "https://rpc.test", scanTimeoutMs: 0 }),
+    ).toThrow("scanTimeoutMs");
+  });
+
+  test("reads the same chain facts through Esplora as through Elements RPC", async () => {
+    const script = ACCOUNT.script_pubkey;
+    const txid = "ab".repeat(32);
+    const routes: Record<string, unknown> = {
+      [`/scripthash/${bytesToHex(sha256(hexToBytes(script)))}/utxo`]: [
+        {
+          txid,
+          vout: 1,
+          value: 100_000,
+          asset: "05".repeat(32),
+          status: { confirmed: true, block_height: 98 },
+        },
+        // Unconfirmed, so it cannot pay a request yet, and confidential:
+        // no amount to report.
+        { txid, vout: 2, value: 7, status: { confirmed: false } },
+        {
+          txid,
+          vout: 3,
+          valuecommitment: "08".repeat(33),
+          status: { confirmed: true, block_height: 98 },
+        },
+      ],
+      [`/tx/${txid}`]: {
+        vout: [
+          { scriptpubkey: "6a" },
+          { scriptpubkey: script, value: 100_000, asset: "05".repeat(32) },
+          { scriptpubkey: script, valuecommitment: "08".repeat(33) },
+        ],
+        status: { confirmed: true, block_height: 98 },
+      },
+      [`/tx/${txid}/status`]: { confirmed: true, block_height: 98 },
+      [`/tx/${txid}/outspend/1`]: { spent: false },
+      [`/tx/${txid}/outspend/2`]: { spent: false },
+      "/blocks/tip/height": 100,
+    };
+    const asked: string[] = [];
+    const esplora = new EsploraClient(
+      "https://esplora.test/api/",
+      async (url, init) => {
+        expect(init?.redirect).toBe("error");
+        // A spend must never read as unspent from the browser's cache.
+        expect(init?.cache).toBe("no-store");
+        const path = url.replace("https://esplora.test/api", "");
+        asked.push(path);
+        return path in routes
+          ? Response.json(routes[path])
+          : new Response("Transaction not found", { status: 404 });
+      },
+    );
+
+    expect(await esplora.getScriptUtxos(script)).toEqual([
+      {
+        txid,
+        vout: 1,
+        scriptPubKey: script,
+        amountSats: 100_000,
+        asset: "05".repeat(32),
+        height: 98,
+      },
+    ]);
+
+    const explicit: ChainOutput = {
+      confirmations: 3,
+      scriptPubKey: script,
+      asset: "05".repeat(32),
+      amountSats: 100_000,
+    };
+    expect(await esplora.getUnspentOutput(txid, 1)).toEqual(explicit);
+    expect(await esplora.getUnspentOutput(txid, 2)).toEqual({
+      confirmations: 3,
+      scriptPubKey: script,
+    });
+    expect(await esplora.getTransactionConfirmations(txid)).toBe(3);
+
+    // Spent in a block or in the mempool, and anything short of "not spent".
+    for (const outspend of [{ spent: true }, {}, null]) {
+      routes[`/tx/${txid}/outspend/1`] = outspend;
+      expect(await esplora.getUnspentOutput(txid, 1)).toBeNull();
+    }
+    routes[`/tx/${txid}/outspend/1`] = { spent: false };
+    // No such output, no such transaction.
+    expect(await esplora.getUnspentOutput(txid, 9)).toBeNull();
+    expect(await esplora.getUnspentOutput("cd".repeat(32), 0)).toBeNull();
+    expect(await esplora.getTransactionConfirmations("cd".repeat(32))).toBe(0);
+
+    // Not yet in a block, and a tip that lags behind the transaction.
+    routes[`/tx/${txid}`] = {
+      ...(routes[`/tx/${txid}`] as object),
+      status: { confirmed: false },
+    };
+    asked.length = 0;
+    expect((await esplora.getUnspentOutput(txid, 1))?.confirmations).toBe(0);
+    expect(asked).not.toContain("/blocks/tip/height");
+    routes[`/tx/${txid}/status`] = { confirmed: true, block_height: 105 };
+    expect(await esplora.getTransactionConfirmations(txid)).toBe(0);
+
+    // The same answer as `gettxout` gives for the same output.
+    const rpc = new ElementsRpcClient({
+      url: "http://127.0.0.1:18884",
+      fetch: async () =>
+        Response.json({
+          result: {
+            confirmations: 3,
+            asset: "05".repeat(32),
+            value: 0.001,
+            scriptPubKey: { hex: script },
+          },
+          error: null,
+        }),
+    });
+    expect(await rpc.getUnspentOutput(txid, 1)).toEqual(explicit);
+    // And the same list of outputs that can pay a request.
+    const scan = new ElementsRpcClient({
+      url: "http://127.0.0.1:18884",
+      fetch: async () =>
+        Response.json({
+          result: {
+            unspents: [
+              {
+                txid,
+                vout: 1,
+                scriptPubKey: script,
+                amount: 0.001,
+                asset: "05".repeat(32),
+                height: 98,
+              },
+              { txid, vout: 3, scriptPubKey: script, height: 98 },
+            ],
+          },
+          error: null,
+        }),
+    });
+    expect(await scan.getScriptUtxos(script)).toEqual(
+      await esplora.getScriptUtxos(script),
+    );
+
+    const failed = (await new EsploraClient(
+      "https://esplora.test",
+      async () => new Response("backend is syncing", { status: 503 }),
+    )
+      .getScriptUtxos(script)
+      .catch((error) => error)) as EsploraError;
+    expect(failed).toBeInstanceOf(EsploraError);
+    expect([failed.status, failed.message]).toEqual([
+      503,
+      "Esplora returned HTTP 503: backend is syncing",
+    ]);
+    expect(() => new EsploraClient("http://esplora.test")).toThrow("HTTPS");
+    expect(() => new EsploraClient("http://127.0.0.1:3001")).not.toThrow();
+    await expect(esplora.getUnspentOutput("xyz", 0)).rejects.toThrow(
+      "outpoint",
+    );
+    await expect(esplora.getUnspentOutput(txid, -1)).rejects.toThrow(
+      "outpoint",
+    );
+  });
+
+  test("holds a price against the time of the Tick issued beside it, as the contract does", async () => {
+    const txid = "ab".repeat(32);
+    const verification = {
+      stormTreeRoot: VERIFICATION.stormTreeRoot,
+      feedId: 4,
+      decimals: 8,
+      verifierAssetId: "04".repeat(32),
+      verifierTapleafHash: "05".repeat(32),
+      tickAssetId: ACCOUNT.tick_asset_id,
+      tickTapleafHash: ACCOUNT_VERIFICATION.tickTapleafHash,
+    };
+    const signedPrice = {
+      price_data: PRICE_DATA,
+      storm_tree_bloom: {
+        branch: BRANCH,
+        signature: signSchnorrDigest(PRIVATE_KEY, PRICE_MESSAGE),
+        proof: PROOF,
+      },
+    };
+    const price = {
+      kind: "signed-price-data",
+      vout: 3,
+      payload: JSON.stringify(signedPrice),
+    };
+    // PRICE_DATA is valid from 1700000000 until 1700000300.
+    const batch = (timestamp: number, results: object[] = [price]) => ({
+      status: "executed" as const,
+      payload: JSON.stringify({
+        txid,
+        results: [
+          ...results,
+          {
+            kind: "tick-utxo",
+            vout: 4,
+            payload: JSON.stringify({ timestamp }),
+          },
+        ],
+      }),
+    });
+    const verifier: ChainOutput = {
+      confirmations: 2,
+      asset: verification.verifierAssetId,
+      amountSats: 1,
+      scriptPubKey:
+        "512048bd0653a96f933e9132843281a8d981037ca8342a6a8941039293c69d0b8e91",
+    };
+    const outputs = (
+      timestamp: number,
+    ): Record<number, ChainOutput | null> => ({
+      3: verifier,
+      4: {
+        confirmations: 2,
+        asset: verification.tickAssetId,
+        amountSats: timestamp,
+        scriptPubKey: ACCOUNT.tick_script_pubkey,
+      },
+    });
+    // Any chain source will do: the checks read it through `ChainClient` alone.
+    let reads: number[] = [];
+    const chain = (found: Record<number, ChainOutput | null>): ChainClient => ({
+      getScriptUtxos: async () => [],
+      getUnspentOutput: async (id, vout) => {
+        expect(id).toBe(txid);
+        reads.push(vout);
+        return found[vout] ?? null;
+      },
+    });
+    const verify = (timestamp: number, found = outputs(timestamp)) =>
+      verifyExecutedTickWithPrice(batch(timestamp), verification, chain(found));
+
+    const time = 1_700_000_100;
+    const pair = await verify(time);
+    expect(pair).toMatchObject({
+      txid,
+      verifierVout: 3,
+      signedPrice,
+      tick: { txid, vout: 4, timestamp: time },
+      price: { feedId: 4, price: 10_000_000_000n, validUntil: 1_700_000_300n },
+    });
+    expect(reads).toEqual([4, 3]);
+
+    // The last second the rate covers, and the first it does not.
+    expect((await verify(1_700_000_299))?.tick.timestamp).toBe(1_700_000_299);
+    await expect(verify(1_700_000_300)).rejects.toThrow("time of its Tick");
+    // The contract sets no lower bound: only `time < valid_until`.
+    expect((await verify(1_699_999_000))?.tick.timestamp).toBe(1_699_999_000);
+
+    for (const found of [
+      { ...outputs(time), 3: null },
+      { ...outputs(time), 3: { ...verifier, amountSats: 2 } },
+      { ...outputs(time), 3: { ...verifier, confirmations: 0 } },
+    ])
+      await expect(verify(time, found)).rejects.toThrow("Verifier");
+    for (const found of [
+      { ...outputs(time), 4: null },
+      { ...outputs(time), 4: { ...verifier, amountSats: time } },
+      outputs(time - 1),
+    ])
+      await expect(verify(time, found)).rejects.toThrow("Tick");
+
+    // A forged rate is refused before the chain is asked about anything.
+    reads = [];
+    const forged = {
+      ...price,
+      payload: JSON.stringify({
+        ...signedPrice,
+        price_data: `${PRICE_DATA.slice(0, 31)}1${PRICE_DATA.slice(32)}`,
+      }),
+    };
+    await expect(
+      verifyExecutedTickWithPrice(
+        batch(time, [forged]),
+        verification,
+        chain(outputs(time)),
+      ),
+    ).rejects.toThrow("oracle price does not verify");
+    await expect(
+      verifyExecutedTickWithPrice(
+        batch(time),
+        { ...verification, feedId: 5 },
+        chain(outputs(time)),
+      ),
+    ).rejects.toThrow("oracle price does not verify");
+    expect(reads).toEqual([]);
+
+    // A batch has to hold exactly one of each.
+    await expect(
+      verifyExecutedTickWithPrice(
+        batch(time, []),
+        verification,
+        chain(outputs(time)),
+      ),
+    ).rejects.toThrow("Verifier");
+    await expect(
+      verifyExecutedTickWithPrice(
+        {
+          status: "executed",
+          payload: JSON.stringify({ txid, results: [price] }),
+        },
+        verification,
+        chain(outputs(time)),
+      ),
+    ).rejects.toThrow("Tick");
+    for (const status of ["processing", "included"] as const)
+      expect(
+        await verifyExecutedTickWithPrice(
+          { ...batch(time), status },
+          verification,
+          chain(outputs(time)),
+        ),
+      ).toBeNull();
+    for (const broken of [
+      { verifierAssetId: "not-hex" },
+      { tickTapleafHash: "not-hex" },
+    ])
+      await expect(
+        verifyExecutedTickWithPrice(
+          batch(time),
+          { ...verification, ...broken },
+          chain(outputs(time)),
+        ),
+      ).rejects.toThrow("32-byte hex");
   });
 });
