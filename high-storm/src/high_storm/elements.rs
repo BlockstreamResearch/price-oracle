@@ -5,6 +5,7 @@ use contracts::artifacts::{
     auth::{AuthProgram, derived_auth::AuthWitness},
     treasury::{TreasuryProgram, derived_treasury::TreasuryWitness},
 };
+use contracts::auth::AuthSpendPath;
 use serde::Deserialize;
 use simplex::{
     either::Either,
@@ -13,7 +14,7 @@ use simplex::{
     simplicityhl::elements::{
         AssetId, BlockHash, Script, opcodes, pset::PartiallySignedTransaction, script::Instruction,
     },
-    transaction::{FinalTransaction, PartialInput, ProgramInput, RequiredSignature, UTXO},
+    transaction::{FinalTransaction, PartialInput, ProgramInput, UTXO},
 };
 
 use super::{assets::StormEyeContractData, user_requests::UserRequestError};
@@ -82,7 +83,7 @@ pub(crate) fn add_storm_eye_input(
     transaction.add_program_input(
         PartialInput::new(utxo.clone()),
         ProgramInput::new(Box::new(program.as_ref().clone()), witness),
-        RequiredSignature::witness_tagged("PATH", ["Left", "1", "0"], STORM_EYE_TAG),
+        AuthSpendPath::required_signature(),
     );
 }
 
@@ -101,7 +102,7 @@ pub(crate) fn add_treasury_inputs<'a>(
                     storm_eye_input_index: 0,
                 },
             ),
-            RequiredSignature::None,
+            None,
         );
     }
 }
@@ -285,7 +286,7 @@ mod tests {
                 txout: TxOut::default(),
                 secrets: None,
             }),
-            RequiredSignature::None,
+            None,
         );
         let mut pset = PartiallySignedTransaction::new_v2();
         let _ = finalize_program_inputs(
