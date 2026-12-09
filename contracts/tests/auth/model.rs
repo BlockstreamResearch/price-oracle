@@ -1,6 +1,3 @@
-//! What the Storm Eye covenant must decide, written independently of `auth.simf`, so the
-//! fuzz engine can judge every mutated transaction with it.
-
 use simplex::either::Either;
 use simplex::fuzz::{Expect, FuzzCase, FuzzProgram, FuzzProgramTrait};
 

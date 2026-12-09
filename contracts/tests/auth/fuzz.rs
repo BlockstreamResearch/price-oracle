@@ -1,10 +1,3 @@
-//! Fuzz tests of the Storm Eye covenant's spending paths, run with `simplex test --fuzz`.
-//!
-//! Each test assembles a valid spend, lets the engine mutate it (amounts, assets,
-//! timelocks, attacker inputs and outputs, reordering) and asks `model` what the
-//! covenant must decide. On every accepted case the engine also redirects the outputs
-//! the covenant locks and re-signs with an attacker key, and both must be refused.
-
 use std::collections::BTreeSet;
 
 use simplex::constants::DUMMY_SIGNATURE;

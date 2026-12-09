@@ -1,6 +1,3 @@
-//! The Voucher's permissionless burn path, fuzzed against BIP68 and the burn tag the SDK
-//! builds.
-
 use simplex::either::Either;
 use simplex::fuzz::{Expect, FuzzCase, Mutations, Scenario};
 use simplex::provider::SimplicityNetwork;

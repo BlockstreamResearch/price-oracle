@@ -1,5 +1,3 @@
-//! Runs a program on one input of an in-memory transaction, without a node.
-
 use simplex::program::{Program, ProgramError, ProgramTrait};
 use simplex::provider::SimplicityNetwork;
 use simplex::simplicityhl::WitnessValues;
