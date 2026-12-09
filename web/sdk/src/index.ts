@@ -3,13 +3,19 @@ import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { bech32m } from "@scure/base";
 
+import {
+  HEX_32,
+  assertHex,
+  assertSecureUrl,
+  validateAuthMethod,
+} from "./checks.js";
+
 const REQUEST_TAG = "OracleNetworkV1/NetworkUserRequests";
 export const WALLET_REQUEST_SIGNATURE_SCHEME =
   "bitcoin-signed-message-ecdsa-v1";
 const PRICE_TAG = "OracleNetworkV1/Price";
 const PRICE_VALIDITY_SECONDS = 300n;
 const MAX_STORM_TREE_DEPTH = 17;
-const HEX_32 = /^[0-9a-f]{64}$/i;
 const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/i;
 const UNSPENDABLE_INTERNAL_KEY =
   "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
@@ -19,6 +25,16 @@ const NOT_COORDINATOR = "this node is not the coordinator";
 const DEFAULT_TIMEOUT_MS = 15_000;
 /** The longest delay timers keep; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
+const MAX_REQUESTS_PER_BATCH = 100;
+const POLICY_FIELDS = [
+  "operational_fee_sats",
+  "tick_burn_reserve_sats",
+  "issuance_transaction_fee_sats",
+  "min_fee_utxo_confirmations",
+  "finality_confirmations",
+  "tick_lifetime_blocks",
+  "max_unpriced_request_blocks",
+] as const;
 
 /** `fetch`, as far as the SDK calls it. */
 export type FetchLike = (
@@ -119,6 +135,34 @@ export type NetworkVerification = {
   stormTreeRoot?: string;
 };
 
+/** What a batch has to bring and how long the network holds its results. */
+export type OraclePolicy = {
+  /** Charged for every request of a batch. */
+  operational_fee_sats: number;
+  /** Held back for every request of a batch, to pay for burning what it issued. */
+  tick_burn_reserve_sats: number;
+  /** Charged once for the transaction issuing a batch. */
+  issuance_transaction_fee_sats: number;
+  /** Confirmations a fee UTXO needs before a request may spend it. */
+  min_fee_utxo_confirmations: number;
+  /** Confirmations after which an included batch reads `executed`. */
+  finality_confirmations: number;
+  /** Blocks after which the network burns a Tick nobody spent. */
+  tick_lifetime_blocks: number;
+  /** Blocks a priced batch waits for a rate before it fails. */
+  max_unpriced_request_blocks: number;
+};
+
+export type FeeEstimate = {
+  /** The least the batch's fee UTXOs must hold for it to be accepted. */
+  required: number;
+  /**
+   * The most its issuance takes: the fee of every request, and the whole
+   * transaction fee, which batches issued in one round share.
+   */
+  charged: number;
+};
+
 export type OracleAccount = {
   address: string;
   script_pubkey: string;
@@ -182,6 +226,27 @@ export type TickRequestResult = {
 export type TickRequestStatus = {
   status: "pending" | "processing" | "included" | "executed" | "failed";
   payload: string | null;
+  /** What a `pending` request waits for; absent in every other status. */
+  waiting?:
+    | {
+        /** The coordinator holds no rate to issue the named feed at. */
+        reason: "price";
+        price_feed_id: number;
+        /** Blocks since the request was queued. */
+        blocks: number;
+        /** The request fails once it has waited more blocks than this. */
+        fails_after_blocks: number;
+      }
+    | {
+        /** Only the next issuance round is awaited. */
+        reason: "round";
+        /** The feed a priced request names; absent for a plain one. */
+        price_feed_id?: number;
+        /** Blocks since the request was queued. */
+        blocks: number;
+        /** A priced request fails once it has waited more blocks than this. */
+        fails_after_blocks?: number;
+      };
 };
 
 export type WaitOptions = {
@@ -265,6 +330,22 @@ export type IssuedTickVerification = {
   tickAssetId: string;
   /** Locally compiled voucher leaf for the requested authentication method. */
   tickTapleafHash: string;
+};
+
+/** No clock: the pair is held against the Tick's own time, as a contract holds it. */
+export type IssuedTickWithPriceVerification = Omit<
+  IssuedPriceVerification,
+  "now"
+> &
+  IssuedTickVerification;
+
+export type IssuedTickWithPrice = {
+  txid: string;
+  tick: IssuedTick;
+  verifierVout: number;
+  signedPrice: SignedPriceData;
+  /** The signed rate, decoded. */
+  price: PriceFeedData;
 };
 
 /** An output as the chain checks read it; a confidential one has no asset or amount. */
@@ -778,6 +859,26 @@ export class PriceOracleClient {
     };
   }
 
+  /**
+   * Read what a batch costs and how long the network holds its results, as
+   * the answering node is configured. Every signer validates a round against
+   * its own fees and Tick lifetime, so the members share those.
+   */
+  async getPolicy(): Promise<OraclePolicy> {
+    const policy = await this.#json<OraclePolicy>("/users/policy");
+    for (const field of POLICY_FIELDS) {
+      const value = policy?.[field];
+      if (!Number.isSafeInteger(value) || value < 0)
+        throw new Error(
+          `coordinator policy ${field} must be a non-negative integer`,
+        );
+    }
+
+    return Object.fromEntries(
+      POLICY_FIELDS.map((field) => [field, policy[field]]),
+    ) as OraclePolicy;
+  }
+
   async getAccount(
     publicKey: string,
     verification: AccountVerification,
@@ -994,6 +1095,41 @@ export class PriceOracleClient {
       );
     return body as Result;
   }
+}
+
+/**
+ * What a batch of `requests` needs in its fee UTXOs and what issuing it
+ * takes. The rest returns to the Account as change, which the network holds
+ * as the burn reserve of what the batch issued.
+ */
+export function estimateRequestFee(
+  policy: Pick<
+    OraclePolicy,
+    | "operational_fee_sats"
+    | "tick_burn_reserve_sats"
+    | "issuance_transaction_fee_sats"
+  >,
+  requests: number | TickRequest,
+): FeeEstimate {
+  const count =
+    typeof requests === "number" ? requests : requests.requests.length;
+  if (!Number.isInteger(count) || count < 1 || count > MAX_REQUESTS_PER_BATCH)
+    throw new Error(`a batch holds 1 to ${MAX_REQUESTS_PER_BATCH} requests`);
+  // Each value on its own: a negative fee can still give a positive total.
+  for (const value of [
+    policy.operational_fee_sats,
+    policy.tick_burn_reserve_sats,
+    policy.issuance_transaction_fee_sats,
+  ])
+    if (!Number.isSafeInteger(value) || value < 0)
+      throw new Error("fee policy must hold non-negative integers");
+  const charged =
+    policy.operational_fee_sats * count + policy.issuance_transaction_fee_sats;
+  const required = charged + policy.tick_burn_reserve_sats * count;
+  if (!Number.isSafeInteger(required) || required < 0)
+    throw new Error("fee policy must hold non-negative integers");
+
+  return { required, charged };
 }
 
 /** Derive an Account and Tick from independently trusted contract leaves and asset IDs. */
@@ -1273,22 +1409,41 @@ export function verifySignedPriceData(
   verification: SignedPriceVerification,
 ): boolean {
   try {
-    if (!HEX_32.test(verification.stormTreeRoot)) return false;
-    assertFeedId(verification.feedId);
-    assertFeedId(verification.decimals);
     if (typeof verification.now !== "bigint" || verification.now < 0n)
       return false;
+    const price = authenticatedPrice(details, verification);
+
+    return (
+      price !== null &&
+      price.receivedAt <= verification.now &&
+      verification.now < price.validUntil
+    );
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * The rate, when a member of the trusted Storm Tree signed it for the expected
+ * feed and decimals; null otherwise. The time it is read at is the caller's.
+ */
+function authenticatedPrice(
+  details: SignedPriceData,
+  verification: Omit<SignedPriceVerification, "now">,
+): PriceFeedData | null {
+  try {
+    if (!HEX_32.test(verification.stormTreeRoot)) return null;
+    assertFeedId(verification.feedId);
+    assertFeedId(verification.decimals);
 
     const price = decodePriceData(details.price_data);
     if (
       price.feedId !== verification.feedId ||
       price.decimals !== verification.decimals ||
-      price.receivedAt > verification.now ||
-      price.validUntil <= verification.now ||
       price.validUntil <= price.receivedAt ||
       price.validUntil - price.receivedAt > PRICE_VALIDITY_SECONDS
     )
-      return false;
+      return null;
 
     const { signature, branch, proof } = details.storm_tree_bloom;
     if (
@@ -1298,19 +1453,19 @@ export function verifySignedPriceData(
       proof.length < 1 ||
       proof.length > MAX_STORM_TREE_DEPTH
     )
-      return false;
+      return null;
 
     let root = sha256(new Uint8Array([...hexToBytes(branch), 0x01]));
     for (const sibling of proof) {
       if (typeof sibling.right !== "boolean" || !HEX_32.test(sibling.hash))
-        return false;
+        return null;
       const hash = hexToBytes(sibling.hash);
       root = sha256(
         new Uint8Array(sibling.right ? [...hash, ...root] : [...root, ...hash]),
       );
     }
     if (bytesToHex(root) !== verification.stormTreeRoot.toLowerCase())
-      return false;
+      return null;
 
     const tagHash = sha256(utf8ToBytes(PRICE_TAG));
     const message = sha256(
@@ -1321,9 +1476,11 @@ export function verifySignedPriceData(
       ]),
     );
 
-    return schnorr.verify(hexToBytes(signature), message, hexToBytes(branch));
+    return schnorr.verify(hexToBytes(signature), message, hexToBytes(branch))
+      ? price
+      : null;
   } catch {
-    return false;
+    return null;
   }
 }
 
@@ -1393,6 +1550,28 @@ export async function verifyExecutedSignedPrice(
   verification: IssuedPriceVerification,
   chain: ChainClient,
 ): Promise<ReturnType<typeof parseExecutedSignedPrice>> {
+  assertVerifierContext(verification);
+  const executed = parseExecutedSignedPrice(status, verification);
+  if (!executed) return null;
+  await assertIssuedVerifier(executed, verification, chain);
+
+  return executed;
+}
+
+function assertTickContext(verification: IssuedTickVerification): void {
+  if (
+    !HEX_32.test(verification.tickAssetId) ||
+    !HEX_32.test(verification.tickTapleafHash)
+  )
+    throw new Error("trusted Tick asset and tapleaf hash must be 32-byte hex");
+}
+
+function assertVerifierContext(
+  verification: Pick<
+    IssuedPriceVerification,
+    "verifierAssetId" | "verifierTapleafHash"
+  >,
+): void {
   if (
     !HEX_32.test(verification.verifierAssetId) ||
     !HEX_32.test(verification.verifierTapleafHash)
@@ -1400,15 +1579,25 @@ export async function verifyExecutedSignedPrice(
     throw new Error(
       "trusted Verifier asset and tapleaf hash must be 32-byte hex",
     );
-  const executed = parseExecutedSignedPrice(status, verification);
-  if (!executed) return null;
+}
 
-  const branch = executed.signedPrice.storm_tree_bloom.branch;
+/** One unit of the Verifier asset, confirmed, unspent and locked to the signing branch. */
+async function assertIssuedVerifier(
+  executed: {
+    txid: string;
+    verifierVout: number;
+    signedPrice: SignedPriceData;
+  },
+  verification: Pick<
+    IssuedPriceVerification,
+    "verifierAssetId" | "verifierTapleafHash"
+  >,
+  chain: ChainClient,
+): Promise<void> {
   const scriptPubKey = elementsTaprootScript(
-    branch,
+    executed.signedPrice.storm_tree_bloom.branch,
     verification.verifierTapleafHash,
   );
-
   await assertUnspentOutput(
     chain,
     executed.txid,
@@ -1416,8 +1605,6 @@ export async function verifyExecutedSignedPrice(
     { asset: verification.verifierAssetId, amountSats: 1, scriptPubKey },
     "Verifier",
   );
-
-  return executed;
 }
 
 /**
@@ -1455,11 +1642,7 @@ export async function verifyExecutedTick(
   verification: IssuedTickVerification,
   chain: ChainClient,
 ): Promise<IssuedTick | null> {
-  if (
-    !HEX_32.test(verification.tickAssetId) ||
-    !HEX_32.test(verification.tickTapleafHash)
-  )
-    throw new Error("trusted Tick asset and tapleaf hash must be 32-byte hex");
+  assertTickContext(verification);
   const executed = executedResult(status, "tick-utxo", "Tick");
   if (!executed) return null;
   const { timestamp } = JSON.parse(executed.result.payload) as {
@@ -1492,6 +1675,42 @@ export async function verifyExecutedTick(
     timestamp,
     scriptPubKey,
   };
+}
+
+/**
+ * Check the Tick and the Verifier one batch issued, as a contract spending
+ * them together does: each is the confirmed, unspent output its covenant
+ * expects, a current member signed the rate, and the rate is still valid at
+ * the time the Tick carries. No clock is read: the pair is held against the
+ * Tick's time alone, which is what `verify_tick_with_price` enforces.
+ */
+export async function verifyExecutedTickWithPrice(
+  status: TickRequestStatus,
+  verification: IssuedTickWithPriceVerification,
+  chain: ChainClient,
+): Promise<IssuedTickWithPrice | null> {
+  assertVerifierContext(verification);
+  assertTickContext(verification);
+  const executed = executedResult(status, "signed-price-data", "Verifier");
+  if (!executed) return null;
+
+  // The signature is checked before the chain is asked about either output.
+  const signedPrice = JSON.parse(executed.result.payload) as SignedPriceData;
+  const price = authenticatedPrice(signedPrice, verification);
+  if (!price)
+    throw new Error("oracle price does not verify against the trusted context");
+  const tick = await verifyExecutedTick(status, verification, chain);
+  if (!tick) return null;
+  if (BigInt(tick.timestamp) >= price.validUntil)
+    throw new Error("oracle price is not valid at the time of its Tick");
+  const verifier = {
+    txid: executed.txid,
+    verifierVout: executed.result.vout,
+    signedPrice,
+  };
+  await assertIssuedVerifier(verifier, verification, chain);
+
+  return { ...verifier, tick, price };
 }
 
 function elementsTaprootScript(
@@ -1569,10 +1788,14 @@ function stillWaiting(
   status: TickRequestStatus | undefined,
   timeoutMs: number,
 ): Error {
+  if (status === undefined)
+    return new Error(`user request status was not read within ${timeoutMs} ms`);
+  const feed =
+    status.waiting?.reason === "price"
+      ? `, waiting for a rate of feed ${status.waiting.price_feed_id}`
+      : "";
   return new Error(
-    status === undefined
-      ? `user request status was not read within ${timeoutMs} ms`
-      : `user request is still ${status.status} after ${timeoutMs} ms`,
+    `user request is still ${status.status} after ${timeoutMs} ms${feed}`,
   );
 }
 
@@ -1668,16 +1891,6 @@ function sleep(milliseconds: number, signal?: AbortSignal): Promise<void> {
   });
 }
 
-function validateAuthMethod(method: TickAuthMethod): void {
-  if (method.kind === "scriptPubKey-auth") {
-    assertHex(method.auth_data, "authentication scriptPubKey");
-    return;
-  }
-  if (!HEX_32.test(method.auth_data)) {
-    throw new Error(`${method.kind} auth data must be 32-byte hex`);
-  }
-}
-
 function assertPrivateKey(privateKey: string): void {
   if (!HEX_32.test(privateKey)) {
     throw new Error("private key must be 32-byte hex");
@@ -1702,13 +1915,6 @@ function assertOutpoint(txid: string, vout: number): void {
     throw new Error("outpoint must be a 32-byte hex txid and an output index");
 }
 
-function assertSecureUrl(value: string, name: string): void {
-  const url = new URL(value);
-  const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-  if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
-    throw new Error(`${name} must use HTTPS (HTTP is loopback-only)`);
-}
-
 function oracleErrorCode(status: number, message: string): OracleErrorCode {
   if (status === 503)
     return message === NOT_COORDINATOR ? "not_coordinator" : "unavailable";
@@ -1727,15 +1933,5 @@ function parseJson(text: string): unknown {
     return JSON.parse(text);
   } catch {
     return undefined;
-  }
-}
-
-function assertHex(value: string, name: string): void {
-  if (
-    value.length === 0 ||
-    value.length % 2 !== 0 ||
-    !/^[0-9a-f]+$/i.test(value)
-  ) {
-    throw new Error(`${name} must be hex`);
   }
 }

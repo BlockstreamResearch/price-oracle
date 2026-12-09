@@ -8,22 +8,23 @@ import {
   EsploraClient,
   PriceOracleClient,
   createTickRequest,
+  estimateRequestFee,
   publicKeyFromPrivateKey,
   verifyExecutedTick,
 } from "@price-oracle/sdk";
+import { loadLeafCompiler } from "@price-oracle/sdk/leaves";
 
 const privateKey = "<development-only 32-byte hex key>";
 const publicKey = publicKeyFromPrivateKey(privateKey);
 const oracle = new PriceOracleClient("http://127.0.0.1:9100");
-const verification = {
+const leaves = await loadLeafCompiler();
+const verification = leaves.accountVerification({
   ownerPublicKey: publicKey,
-  network: "elementsregtest" as const,
+  network: "elementsregtest",
   stormEyeAssetId: "<independently verified Storm Eye asset ID>",
   tickAssetId: "<independently verified Tick asset ID>",
   verifierAssetId: "<independently verified Verifier asset ID>",
-  accountTapleafHash: "<locally compiled Account leaf for this owner>",
-  tickTapleafHash: "<locally compiled signature-authorized voucher leaf>",
-};
+});
 const account = await oracle.getAccount(publicKey, verification);
 
 const chain = new EsploraClient("<independently trusted Esplora URL>");
@@ -34,11 +35,80 @@ const request = createTickRequest(
   privateKey,
   feeUtxos.map(({ txid, vout }) => `${txid}:${vout}`),
 );
+// What the fee UTXOs have to hold before the request is worth sending.
+const { required } = estimateRequestFee(await oracle.getPolicy(), request);
+const held = feeUtxos.reduce((total, { amountSats }) => total + amountSats, 0);
+if (held < required)
+  throw new Error(`the fee UTXOs hold ${held} sats, less than ${required}`);
 const { request_hash } = await oracle.submitTickRequest(request);
 
 const status = await oracle.waitForTickRequest(request_hash);
 const tick = await verifyExecutedTick(status, verification, chain);
 ```
+
+## Contract Leaves
+
+`getAccount` and the chain checks pin two tapleaf hashes that only a compiler
+can produce. `@price-oracle/sdk/leaves` ships that compiler: the SimplicityHL
+compiler the nodes run, built for WebAssembly together with the contract
+sources of this SDK's revision. It is a separate entry point, so a page that
+compiles nothing does not download its module, about 0.9 MB and a third of
+that compressed.
+
+```ts
+import { loadLeafCompiler } from "@price-oracle/sdk/leaves";
+
+const leaves = await loadLeafCompiler();
+const accountTapleafHash = leaves.accountTapleafHash(stormEyeAssetId, owner);
+const tickTapleafHash = leaves.voucherTapleafHash(stormEyeAssetId, {
+  kind: "signature-auth",
+  auth_data: owner,
+});
+```
+
+`voucherTapleafHash` takes the authentication method a request names, and its
+leaf is the one a Tick and a Verifier of that method share. The `auth_data` of
+`asset-id-auth` goes into the covenant as it is given: the asset ID's bytes in
+the order the chain stores them, which is the reverse of how Elements and
+explorers print an asset ID.
+`accountVerification(context)` fills both leaves of an `AccountVerification`:
+the Tick for `authScriptPubKey` when one is given, for the owner's signature
+otherwise. A leaf belongs to its arguments, so each owner, Storm Eye asset and
+authentication method is compiled for separately; one compilation takes tens
+of milliseconds.
+
+`loadLeafCompiler()` fetches `leaves.wasm` from beside the module, and reads it
+from disk outside a browser. A bundler that does not follow
+`new URL("./leaves.wasm", import.meta.url)` needs the address spelled out:
+import `@price-oracle/sdk/leaves.wasm` as an asset and pass its URL, a
+`Response`, or the bytes. A page with a Content Security Policy has to allow
+WebAssembly (`'wasm-unsafe-eval'`).
+
+The module decides the leaves every later check trusts, so an address passed
+to `loadLeafCompiler` must be on the page's own origin, HTTPS, or HTTP on
+loopback, and it is fetched without following redirects. A module from
+anywhere else is as good as a coordinator choosing the Account address.
+
+The compiler replaces the local Rust build, not the judgement behind it: the
+leaves are those of the contract version built into this SDK, and the Storm Eye
+asset ID given to it is still a trust anchor to obtain independently.
+
+The module is a build product and is not kept in the repository.
+`bun run build:leaves` builds `dist/leaves.wasm` in a container pinned by
+digest, from the workspace's contracts and the compiler crates the nodes lock,
+and fails if it resolved any others; it writes the module's SHA-256 beside it.
+Build it before using this entry point from a checkout, and again whenever a
+contract or the compiler changes; packing the SDK without it fails. CI builds
+the module the same way whenever its sources change, tests it, and keeps it
+with its checksum as a workflow artifact. Nothing checks yet which module a
+package carries: before publishing, put the CI build in `dist/` and compare
+its SHA-256 with the one CI recorded.
+
+`cargo test` in `leaves` holds every leaf against the one the `contracts`
+crate compiles, and pins the leaves the node issues under. `bun test` checks
+the request each leaf is compiled from without the module, and holds the built
+module against the same pinned leaves, skipping those tests while it is not
+built.
 
 ## Chain Access
 
@@ -67,6 +137,34 @@ and refuses another scan until it is done.
 
 Esplora is always read past the browser's HTTP cache: Esplora lets its answer
 for an unspent output be cached, and a spend must not read as unspent.
+
+## Fees and Lifetimes
+
+`getPolicy()` reads what the network charges and how long it holds results:
+the fee and the burn reserve of each request, the fee of the issuance
+transaction, the confirmations a fee UTXO needs, the confirmations after which
+a batch reads `executed`, the blocks after which an unspent Tick is burned, and
+the blocks a priced request waits for a rate. All of these are the same on
+every member of the network but one: the fees and the Tick lifetime because
+each signer validates a round against its own, the fee UTXO confirmations and
+the wait for a rate because they are fixed in the node itself. Only
+`finality_confirmations` is the answering node's own configuration. A node built
+before `GET /users/policy` existed answers it with `not_found`.
+
+`estimateRequestFee(policy, request)` applies the coordinator's own rule to a
+request, or to a number of requests:
+
+```ts
+const policy = await oracle.getPolicy();
+const { required, charged } = estimateRequestFee(policy, request);
+```
+
+`required` is the least the fee UTXOs must hold for the batch to be accepted:
+the fee and the reserve of every request, and the transaction fee. `charged` is
+the most its issuance takes: the fees without the reserve. The rest returns to
+the Account as change, and that change is the burn reserve of what the batch
+issued, so it is not a fee UTXO for another request until those outputs are
+burned.
 
 ## Errors, Retries and Several Nodes
 
@@ -154,6 +252,13 @@ that outlasts the retries ends the wait. The timeout and the signal also cut
 short a status read in progress, so a node that stops answering cannot hold the
 wait past them.
 
+A `pending` status says what it waits for. `waiting.reason` is `price` while
+the coordinator holds no rate to issue the named feed at, and `round` once only
+the next issuance round is awaited; `waiting.blocks` counts the blocks since
+the request was queued, and a priced request fails once that passes
+`waiting.fails_after_blocks`. A timeout names the feed a request was still
+waiting on. A node built before `waiting` existed leaves it out.
+
 Issuance follows block production. With one-minute blocks and two finality
 confirmations a request takes a few minutes. A request that names a feed, with
 or without `withTick`, fails once it has waited more than ten blocks, whatever
@@ -193,9 +298,9 @@ and its x-only account key. Its canonical message binds both keys, fee
 outpoints, and complete request kinds/payloads.
 
 `createTickSpendPlan` validates the cross-covenant layout required when a
-prediction position consumes a Tick. Program and witness
-assembly remains in Rust/Simplex because reproducing consensus-critical
-Simplicity compilation in browser JavaScript is unsafe.
+prediction position consumes a Tick. Program and witness assembly remains in
+Rust/Simplex. The leaf compiler above runs the nodes' own SimplicityHL
+compiler; nothing in the SDK reimplements Simplicity compilation in JavaScript.
 
 ## Account Verification
 
@@ -208,15 +313,16 @@ script, asset ID and network must match before the method returns. The returned
 object contains locally derived values, not unchecked coordinator fields.
 
 Obtain asset IDs from independently verified issuance or trusted configuration,
-not the same coordinator response. Obtain `accountTapleafHash` from
+not the same coordinator response. Obtain the leaves from the leaf compiler
+described above, or in Rust: `accountTapleafHash` from
 `AccountProgram::get_tapleaf_hash()` after local Rust/Simplex compilation with
 `AccountArguments` containing the verified Storm Eye asset's consensus bytes
 and the intended owner's x-only key. Obtain `tickTapleafHash` from
 `Voucher::get_tapleaf_hash()` with the same Storm Eye asset and the intended
 signature or script authentication method. Use the matching reviewed contract
 version. These leaves are specific to their arguments: recompile for a new
-owner, Storm Eye asset or Tick authentication method. The SDK does not itself
-compile Simplicity or prove that supplied trust anchors were derived correctly.
+owner, Storm Eye asset or Tick authentication method. The SDK does not prove
+that supplied trust anchors were derived correctly.
 
 `deriveAccount(verification)` is also exported for offline derivation using
 those same independent anchors. A wrong or missing verification context fails
@@ -267,8 +373,8 @@ const executed = await verifyExecutedSignedPrice(status, {
 
 Import these helpers from `@price-oracle/sdk`. The `chain` client must use an
 independently trusted Elements RPC or Esplora endpoint. Pin the asset ID from
-verified network issuance and the voucher leaf from local Rust/Simplex
-compilation for the requested authentication method and network.
+verified network issuance and the voucher leaf from the leaf compiler or a
+local Rust/Simplex compilation for the requested authentication method.
 Neither value should come unchecked from the coordinator. The check reads the
 output with mempool spends
 included, requires at least one confirmation, the explicit Verifier asset and
@@ -281,9 +387,38 @@ Verifier. `createSignedPriceRequest(privateKey, feeUtxos, feedId, authMethod,
 { withTick: true })` orders both in one batch under the same authentication
 method, as `createWalletSignedPriceRequest` does for a wallet. Both are issued
 in one transaction: the batch pays the per-output fee twice and the issuance fee
-once, and its fee UTXOs must also cover a burn reserve for each output. Check
-the Verifier with `verifyExecutedSignedPrice` and the Tick with
-`verifyExecutedTick`.
+once, and its fee UTXOs must also cover a burn reserve for each output.
+
+`verifyExecutedTickWithPrice(status, verification, chain)` checks such a batch
+as the contract's `verify_tick_with_price` will: the Tick and the Verifier are
+each the confirmed, unspent output their covenant expects, a member of the
+trusted Storm Tree signed the rate for the expected feed and decimals, and the
+rate is still valid at the time the Tick carries.
+
+```ts
+const pair = await verifyExecutedTickWithPrice(status, {
+  stormTreeRoot: trustedCurrentStormEyeRoot,
+  feedId: expectedFeedId,
+  decimals: expectedDecimals,
+  verifierAssetId: trustedVerifierAssetId,
+  verifierTapleafHash: tickTapleafHash,
+  tickAssetId: trustedTickAssetId,
+  tickTapleafHash,
+}, chain);
+```
+
+The same leaf is passed for both outputs on purpose. One batch orders the Tick
+and the Verifier under one authentication method, so both commit to the same
+voucher leaf and differ only in their internal key: the signing branch for the
+Verifier, the unspendable key for the Tick. The locally compiled voucher leaf
+for the batch's method is therefore both `verifierTapleafHash` and
+`tickTapleafHash`.
+
+It takes no `now`: the contract holds the rate against the Tick's time, not
+against a clock, so a pair that passes stays spendable together until the Tick
+expires. It returns the `IssuedTick`, the Verifier's output index, the signed
+rate and its decoded `price`, and `null` before the request is `executed`.
+`verifyExecutedSignedPrice` and `verifyExecutedTick` check either output alone.
 
 Coordinator URLs must use HTTPS, except HTTP on `localhost`, `127.0.0.1`, or
 `[::1]` for local development. Redirects are rejected. HTTPS does not replace
