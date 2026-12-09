@@ -69,7 +69,6 @@ pub fn rejects_signed<C, T>(
     check(context, inputs, build, Some(signature), Expect::Reject);
 }
 
-/// Runs the cases on one input, the program spending it.
 fn check<C, T>(
     context: &TestContext<FuzzMode>,
     inputs: impl Strategy<Value = T> + 'static,
@@ -93,7 +92,7 @@ fn check<C, T>(
 
     let engine = context.engine(scenario).spec(move |_| expect);
 
-    // Negative scenarios deliberately generate no accepting witness.
+    // A reject scenario has no accepting case to find.
     if expect == Expect::Reject {
         engine.allow_unspendable().run();
     } else {
@@ -101,7 +100,7 @@ fn check<C, T>(
     }
 }
 
-/// `Scenario::default()`'s one input, carrying `signature` when the case verifies one.
+/// One input for the program, carrying `signature` when the case verifies one.
 fn spending_transaction<C: DispatchCase>(signature: Option<ProgramSignature>) -> FinalTransaction {
     let mut transaction = FinalTransaction::new();
 

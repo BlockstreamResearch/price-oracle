@@ -1,5 +1,5 @@
-//! What the Storm Eye covenant must decide, written from the spec (§1.4) rather than
-//! from `auth.simf`, so the fuzz engine can judge every mutated transaction with it.
+//! What the Storm Eye covenant must decide, written independently of `auth.simf`, so the
+//! fuzz engine can judge every mutated transaction with it.
 
 use simplex::either::Either;
 use simplex::fuzz::{Expect, FuzzCase, FuzzProgram, FuzzProgramTrait};
@@ -27,10 +27,9 @@ pub type Kind = Either<u32, Either<Either<(Bytes32, u32), (u32, u32)>, Either<u8
 
 pub type Bloom = ([u8; 64], Branch, [WitnessStep; WITNESS_DEPTH]);
 
-/// The name the covenant is added to the scenarios with.
 pub const AUTH: &str = "auth";
 
-/// §1.4.3: a rescue block update moves the rescue height three years of minutes ahead.
+/// Path 3: a rescue block update moves the rescue height three years of minutes ahead.
 pub const RESCUE_EXTENSION: u32 = 1_576_800;
 
 pub fn storage_slots((merkle_root, rescue_block_number): Storage) -> Vec<Bytes32> {
@@ -72,7 +71,6 @@ pub fn expected(case: &FuzzCase<'_>) -> Expect {
 /// A covenant that asks only for a Storm Eye input it names: the Account, the Treasury
 /// and the voucher's network path.
 pub trait NetworkAuthorized: FuzzProgramTrait {
-    /// The name it is added to the scenarios with.
     const NAME: &'static str;
 
     fn arguments(storm_eye_asset: Bytes32) -> Self::Arguments;
@@ -278,7 +276,7 @@ impl Model<'_, '_> {
         *branch == signer && folded == merkle_root
     }
 
-    /// §1.4.1-§1.4.3 and §1.4.6: the whole input, same asset and amount, at one output.
+    /// Paths 1-3 and 6: the whole input, same asset and amount, at one output.
     fn moves_whole(&self, input: usize, output_index: u32, script_hash: Bytes32) -> bool {
         let output = output_index as usize;
 
@@ -288,7 +286,7 @@ impl Model<'_, '_> {
             && self.case.output_amount(output) == self.case.input_amount(input)
     }
 
-    /// §1.4.4: input 0 into outputs `0..count`, each under the same storage, in the same
+    /// Path 4: input 0 into outputs `0..count`, each under the same storage, in the same
     /// asset, adding up to the input.
     fn splits(&self, input: usize, count: u8) -> bool {
         let max = self.auth.arguments().max_split_utxos_count;
@@ -307,7 +305,7 @@ impl Model<'_, '_> {
         input == 0 && count > 1 && count < max && total == Some(self.case.input_amount(input))
     }
 
-    /// §1.4.5: inputs `0..count`, each this covenant in the same asset, into output 0.
+    /// Path 5: inputs `0..count`, each this covenant in the same asset, into output 0.
     fn merges(&self, input: usize, count: u8) -> bool {
         let max = self.auth.arguments().max_merge_utxos_count;
         let inputs = usize::from(count);

@@ -6,7 +6,7 @@ use price_feed::PriceFeedData;
 use super::case::{self, Bytes32};
 use super::common::case::DispatchCase;
 
-/// `TREE_DEPTH` levels: the deepest tree a nodes' proof can need.
+/// A proof that uses all `WITNESS_DEPTH` levels, the deepest the covenant takes.
 #[test]
 fn network_authorization_folds_the_full_witness_depth() {
     let leaves: Vec<Branch> = (0..(1u32 << (WITNESS_DEPTH - 1)) + 1)

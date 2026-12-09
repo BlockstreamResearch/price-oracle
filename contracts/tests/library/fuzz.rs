@@ -71,8 +71,6 @@ fn tree_with(signer: Branch, others: &[Branch]) -> MerkleTree {
     build_tree(&leaves.into_iter().collect::<Vec<_>>())
 }
 
-// 0. storm_eye::storm_tree
-
 #[simplex::fuzz]
 fn network_authorization_accepts_a_branch_anywhere_in_the_tree(context: TestContext<FuzzMode>) {
     let signer = signer_branch(&context);
@@ -160,8 +158,6 @@ fn network_authorization_rejects_another_branchs_proof(context: TestContext<Fuzz
     );
 }
 
-// 1. storm_eye::storage
-
 #[simplex::fuzz]
 fn storage_script_hash_matches_the_simplex_storage_layout(context: TestContext<FuzzMode>) {
     accepts(
@@ -171,8 +167,6 @@ fn storage_script_hash_matches_the_simplex_storage_layout(context: TestContext<F
     );
 }
 
-// 2. sdk::voucher_verifier::encode_price_feed_data
-
 #[simplex::fuzz]
 fn encode_price_feed_data_matches_the_network_encoding(context: TestContext<FuzzMode>) {
     accepts(&context, arb_price_feed_data(), |data| {
@@ -180,14 +174,10 @@ fn encode_price_feed_data_matches_the_network_encoding(context: TestContext<Fuzz
     });
 }
 
-// 3. sdk::voucher_verifier::get_price_message
-
 #[simplex::fuzz]
 fn price_message_matches_what_the_network_signs(context: TestContext<FuzzMode>) {
     accepts(&context, arb_price_feed_data(), case::price_message);
 }
-
-// 4. lib::taproot
 
 #[simplex::fuzz]
 fn p2tr_script_hash_matches_bip341(context: TestContext<FuzzMode>) {

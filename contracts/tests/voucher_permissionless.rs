@@ -16,7 +16,6 @@ use contracts::voucher::{Voucher, VoucherAuthMethod, VoucherParameters, VoucherS
 /// The witness path of the permissionless burn: `Right(Right(Right(output_index)))`.
 const PERMISSIONLESS_PATH: [&str; 3] = ["Right", "Right", "Right"];
 
-/// The name the voucher is added to the scenario with.
 const VOUCHER: &str = "voucher";
 
 const VOUCHER_AMOUNT: u64 = 1_700_000_000;
@@ -40,7 +39,6 @@ fn sequence_allows_burn(sequence: u32) -> bool {
     sequence & 0x8040_0000 == 0x0040_0000 && sequence & 0xffff >= 9
 }
 
-/// What the contract must decide for a case of the engine, from its transaction.
 fn expected_permissionless_burn(case: &FuzzCase<'_>) -> Expect {
     // Where the voucher input ended up after the mutations.
     let voucher_input = case.input_index(0);

@@ -54,7 +54,6 @@ fn rescue_script() -> Script {
     Script::from(vec![0x51, 0x51])
 }
 
-/// A plain output, outside every covenant.
 fn escape_script() -> Script {
     Script::from(vec![0x51])
 }
@@ -167,7 +166,6 @@ fn with_guarded(mut transaction: FinalTransaction) -> (FinalTransaction, usize) 
     (transaction, input)
 }
 
-/// `total` in `count` parts, the remainder on the last.
 fn parts(total: u64, count: usize) -> Vec<u64> {
     let part = total / count as u64;
     let mut parts = vec![part; count];
@@ -221,7 +219,6 @@ fn values(storage: Storage, witness: impl FnOnce(Storage) -> AuthWitness) -> Fuz
     }
 }
 
-/// Values of a path 1-5 spend taking `kind`.
 fn authorized_values(
     signer: Branch,
     kind: impl Strategy<Value = Kind>,
@@ -241,7 +238,6 @@ fn authorized_values(
         )
 }
 
-/// Values of a rescue spend.
 fn rescue_values() -> impl Strategy<Value = FuzzProgramValues> {
     (
         arb_bytes32(),
@@ -316,7 +312,7 @@ fn add_guarded<P: NetworkAuthorized>(scenario: &mut Scenario, input: usize) {
         .bind_witness(|witness, case| *witness = P::witness(case.input_index(0) as u32));
 }
 
-/// Runs `scenario` against the model. `spendable` is false when no case may be accepted.
+/// `spendable` is false when no case may be accepted.
 fn run(context: &TestContext<FuzzMode>, scenario: Scenario, spendable: bool) {
     run_spec(context, scenario, model::expected, spendable);
 }
