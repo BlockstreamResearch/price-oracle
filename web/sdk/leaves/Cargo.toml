@@ -11,12 +11,12 @@ crate-type = ["cdylib", "rlib"]
 # tooling, which does not build for WebAssembly. The tests hold every leaf
 # against the one that crate compiles.
 [dependencies]
-simplicityhl = { version = "=0.8.0", features = ["serde"] }
+simplicityhl = { version = "=0.9.0", features = ["serde"] }
 hex = "0.4.3"
 
 [dev-dependencies]
 contracts = { path = "../../../contracts" }
-simplex = { package = "smplx-std", version = "0.1.1" }
+simplex = { package = "smplx-std", version = "0.3.0" }
 
 [profile.release]
 opt-level = "z"

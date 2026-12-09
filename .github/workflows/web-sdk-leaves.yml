@@ -23,7 +23,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  SIMPLEX_VERSION: 0.2.0
+  SIMPLEX_VERSION: 0.3.0
 
 jobs:
   module:

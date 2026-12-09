@@ -17,3 +17,5 @@ web/sdk/dist/leaves.wasm.sha256
 
 node_modules/
 .vite/
+# Simplex fuzz failures
+contracts/fuzz-failures

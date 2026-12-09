@@ -29,6 +29,8 @@ pub enum TransactionHelperError {
     Invalid(String),
     #[error("failed to extract final transaction: {0}")]
     Pset(String),
+    #[error("UTXO asset or amount is unknown: {0}")]
+    Utxo(#[from] simplex::transaction::UtxoError),
 }
 
 #[derive(Deserialize)]
