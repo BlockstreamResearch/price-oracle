@@ -2,11 +2,16 @@
 //! from `auth.simf`, so the fuzz engine can judge every mutated transaction with it.
 
 use simplex::either::Either;
-use simplex::fuzz::{Expect, FuzzCase, FuzzProgram};
+use simplex::fuzz::{Expect, FuzzCase, FuzzProgram, FuzzProgramTrait};
 
 use contracts::artifacts::account::AccountProgram;
+use contracts::artifacts::account::derived_account::{AccountArguments, AccountWitness};
 use contracts::artifacts::auth::AuthProgram;
 use contracts::artifacts::auth::derived_auth::AuthWitness;
+use contracts::artifacts::treasury::TreasuryProgram;
+use contracts::artifacts::treasury::derived_treasury::{TreasuryArguments, TreasuryWitness};
+use contracts::artifacts::voucher::VoucherProgram;
+use contracts::artifacts::voucher::derived_voucher::{VoucherArguments, VoucherWitness};
 use contracts::auth::{Branch, WITNESS_DEPTH, WitnessStep};
 use storm_tree::smt::{hash_leaf, hash_node};
 
@@ -22,9 +27,8 @@ pub type Kind = Either<u32, Either<Either<(Bytes32, u32), (u32, u32)>, Either<u8
 
 pub type Bloom = ([u8; 64], Branch, [WitnessStep; WITNESS_DEPTH]);
 
-/// The names the covenant and the Account are added to the scenarios with.
+/// The name the covenant is added to the scenarios with.
 pub const AUTH: &str = "auth";
-pub const ACCOUNT: &str = "account";
 
 /// §1.4.3: a rescue block update moves the rescue height three years of minutes ahead.
 pub const RESCUE_EXTENSION: u32 = 1_576_800;
@@ -65,15 +69,108 @@ pub fn expected(case: &FuzzCase<'_>) -> Expect {
     }
 }
 
-/// The spec of a scenario with an Account input too: the Account may move only when the
-/// input it names is a Storm Eye the network signed for, on paths 1-5.
-pub fn expected_with_account(case: &FuzzCase<'_>) -> Expect {
+/// A covenant that asks only for a Storm Eye input it names: the Account, the Treasury
+/// and the voucher's network path.
+pub trait NetworkAuthorized: FuzzProgramTrait {
+    /// The name it is added to the scenarios with.
+    const NAME: &'static str;
+
+    fn arguments(storm_eye_asset: Bytes32) -> Self::Arguments;
+
+    fn witness(storm_eye_input: u32) -> Self::Witness;
+
+    /// The Storm Eye asset it asks for and the input it names.
+    fn storm_eye(program: &FuzzProgram<'_, Self>) -> (Bytes32, usize);
+}
+
+impl NetworkAuthorized for AccountProgram {
+    const NAME: &'static str = "account";
+
+    fn arguments(storm_eye_asset: Bytes32) -> AccountArguments {
+        AccountArguments {
+            storm_eye_asset_id: storm_eye_asset,
+            account_owner_pubkey: [0; 32],
+        }
+    }
+
+    fn witness(storm_eye_input: u32) -> AccountWitness {
+        AccountWitness {
+            storm_eye_input_index: storm_eye_input,
+        }
+    }
+
+    fn storm_eye(program: &FuzzProgram<'_, Self>) -> (Bytes32, usize) {
+        (
+            program.arguments().storm_eye_asset_id,
+            program.witness().storm_eye_input_index as usize,
+        )
+    }
+}
+
+impl NetworkAuthorized for TreasuryProgram {
+    const NAME: &'static str = "treasury";
+
+    fn arguments(storm_eye_asset: Bytes32) -> TreasuryArguments {
+        TreasuryArguments {
+            storm_eye_asset_id: storm_eye_asset,
+        }
+    }
+
+    fn witness(storm_eye_input: u32) -> TreasuryWitness {
+        TreasuryWitness {
+            storm_eye_input_index: storm_eye_input,
+        }
+    }
+
+    fn storm_eye(program: &FuzzProgram<'_, Self>) -> (Bytes32, usize) {
+        (
+            program.arguments().storm_eye_asset_id,
+            program.witness().storm_eye_input_index as usize,
+        )
+    }
+}
+
+/// A voucher on the network path, whatever its own authentication method.
+impl NetworkAuthorized for VoucherProgram {
+    const NAME: &'static str = "voucher";
+
+    fn arguments(storm_eye_asset: Bytes32) -> VoucherArguments {
+        VoucherArguments {
+            storm_eye_asset_id: storm_eye_asset,
+            auth_method: 0,
+            auth_asset_id: [0; 32],
+            auth_script_hash: [0; 32],
+            auth_pubkey: [0; 32],
+        }
+    }
+
+    fn witness(storm_eye_input: u32) -> VoucherWitness {
+        VoucherWitness {
+            path: Either::Right(Either::Right(Either::Left(storm_eye_input))),
+        }
+    }
+
+    fn storm_eye(program: &FuzzProgram<'_, Self>) -> (Bytes32, usize) {
+        let Either::Right(Either::Right(Either::Left(storm_eye_input))) = program.witness().path
+        else {
+            unreachable!("the scenario takes the network path")
+        };
+
+        (
+            program.arguments().storm_eye_asset_id,
+            storm_eye_input as usize,
+        )
+    }
+}
+
+/// The spec of a scenario with a network-authorized covenant `P` too: it may move only
+/// when the input it names is a Storm Eye the network signed for, on paths 1-5.
+pub fn expected_with<P: NetworkAuthorized>(case: &FuzzCase<'_>) -> Expect {
     let auth = case.program::<AuthProgram>(AUTH);
-    let account = case.program::<AccountProgram>(ACCOUNT);
-    let storm_eye = account.witness().storm_eye_input_index as usize;
+    let (storm_eye_asset, storm_eye) = P::storm_eye(&case.program::<P>(P::NAME));
 
     let signed_storm_eye = auth.inputs().contains(&storm_eye)
-        && case.input_asset(storm_eye) == account.arguments().storm_eye_asset_id
+        && case.input_asset(storm_eye) == storm_eye_asset
         && matches!(auth.witness().path, Either::Left(_));
 
     if expected(case) == Expect::Accept && signed_storm_eye {

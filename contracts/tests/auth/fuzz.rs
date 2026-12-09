@@ -23,16 +23,17 @@ use simplex::utils::hash_script;
 use simplex::{FuzzMode, TestContext};
 
 use contracts::artifacts::account::AccountProgram;
-use contracts::artifacts::account::derived_account::AccountArguments;
 use contracts::artifacts::auth::AuthProgram;
 use contracts::artifacts::auth::derived_auth::{AuthArguments, AuthWitness};
+use contracts::artifacts::treasury::TreasuryProgram;
+use contracts::artifacts::voucher::VoucherProgram;
 use contracts::auth::{AuthSpendPath, Branch, build_tree, witness_proof};
 
 use super::common::fuzz::{arb_bytes32, arb_u32, signer_branch};
 use super::fixtures::{MAX_MERGE_UTXOS_COUNT, MAX_SPLIT_UTXOS_COUNT, STORM_EYE_SUPPLY};
 use super::model::{
-    self, ACCOUNT, AUTH, Bloom, Bytes32, Kind, RESCUE_EXTENSION, Storage, program_storage,
-    storage_slots,
+    self, AUTH, Bloom, Bytes32, Kind, NetworkAuthorized, RESCUE_EXTENSION, Storage,
+    program_storage, storage_slots,
 };
 
 const STORM_EYE_ASSET: [u8; 32] = [0x5e; 32];
@@ -45,8 +46,9 @@ const RESCUE_LOCKTIME: u32 = 1_000;
 const FEE_ASSET: [u8; 32] = [0xfe; 32];
 const FEE: u64 = 500;
 
-const ACCOUNT_ASSET: [u8; 32] = [0xac; 32];
-const ACCOUNT_AMOUNT: u64 = 1_000;
+/// What a network-authorized covenant's input holds.
+const GUARDED_ASSET: [u8; 32] = [0xac; 32];
+const GUARDED_AMOUNT: u64 = 1_000;
 
 fn rescue_script() -> Script {
     Script::from(vec![0x51, 0x51])
@@ -144,22 +146,22 @@ fn with_outputs(mut transaction: FinalTransaction, outputs: &[(Script, u64)]) ->
     transaction
 }
 
-/// An Account input after the template's inputs, and a plain output that takes its coins.
-/// Returns the transaction and the Account's input.
-fn with_account(mut transaction: FinalTransaction) -> (FinalTransaction, usize) {
+/// A network-authorized covenant's input after the template's inputs, and a plain output
+/// that takes its coins. Returns the transaction and the covenant's input.
+fn with_guarded(mut transaction: FinalTransaction) -> (FinalTransaction, usize) {
     let input = transaction.n_inputs();
     let utxo = UTXO::explicit(
         OutPoint::new(Txid::from_byte_array([0xac; 32]), 0),
         Script::new(),
-        ACCOUNT_AMOUNT,
-        AssetId::from_byte_array(ACCOUNT_ASSET),
+        GUARDED_AMOUNT,
+        AssetId::from_byte_array(GUARDED_ASSET),
     );
 
     transaction.add_input(PartialInput::new(utxo), None);
     transaction.add_output(PartialOutput::new(
         escape_script(),
-        ACCOUNT_AMOUNT,
-        AssetId::from_byte_array(ACCOUNT_ASSET),
+        GUARDED_AMOUNT,
+        AssetId::from_byte_array(GUARDED_ASSET),
     ));
 
     (transaction, input)
@@ -305,20 +307,13 @@ fn add_rescue(scenario: &mut Scenario, inputs: &[usize]) {
     }
 }
 
-/// An Account on `input`, naming the Storm Eye at input 0 wherever the mutations moved it.
-fn add_account(scenario: &mut Scenario, input: usize) {
+/// `P` on `input`, naming the Storm Eye at input 0 wherever the mutations moved it.
+fn add_guarded<P: NetworkAuthorized>(scenario: &mut Scenario, input: usize) {
     scenario
-        .add::<AccountProgram>(ACCOUNT)
+        .add::<P>(P::NAME)
         .spends(input)
-        .bind_arguments(|arguments, _| {
-            *arguments = AccountArguments {
-                storm_eye_asset_id: STORM_EYE_ASSET,
-                account_owner_pubkey: [0; 32],
-            }
-        })
-        .bind_witness(|witness, case| {
-            witness.storm_eye_input_index = case.input_index(0) as u32;
-        });
+        .bind_arguments(|arguments, _| *arguments = P::arguments(STORM_EYE_ASSET))
+        .bind_witness(|witness, case| *witness = P::witness(case.input_index(0) as u32));
 }
 
 /// Runs `scenario` against the model. `spendable` is false when no case may be accepted.
@@ -586,36 +581,66 @@ fn two_rescues_cannot_share_one_output(context: TestContext<FuzzMode>) {
     run(&context, scenario, false);
 }
 
-// Storm Eye and Account in one transaction
+// Storm Eye and a network-authorized covenant in one transaction
 
-/// A liveness check: the Account always names the covenant input, so it moves exactly when
-/// the signed Storm Eye does. Which input it names is not fuzzed.
-#[simplex::fuzz]
-fn account_moves_next_to_a_signed_storm_eye(context: TestContext<FuzzMode>) {
-    let (transaction, account) = with_account(with_outputs(
+/// A liveness check: `P` always names the covenant input, so it moves exactly when the
+/// signed Storm Eye does. Which input it names is not fuzzed.
+fn moves_next_to_a_signed_storm_eye<P: NetworkAuthorized>(context: &TestContext<FuzzMode>) {
+    let (transaction, guarded) = with_guarded(with_outputs(
         authorized_inputs(&[STORM_EYE_SUPPLY]),
         &[(Script::new(), STORM_EYE_SUPPLY)],
     ));
 
     let mut scenario = Scenario::new(transaction);
-    add_inclusion(&mut scenario, signer_branch(&context), &[0]);
-    add_account(&mut scenario, account);
+    add_inclusion(&mut scenario, signer_branch(context), &[0]);
+    add_guarded::<P>(&mut scenario, guarded);
 
-    run_spec(&context, scenario, model::expected_with_account, true);
+    run_spec(context, scenario, model::expected_with::<P>, true);
 }
 
-/// A rescue spends the Storm Eye without the network, so it cannot authorise the Account.
-#[simplex::fuzz]
-#[ignore = "account.simf accepts any Storm Eye input, and a rescue spends one unsigned"]
-fn account_does_not_move_next_to_a_rescue(context: TestContext<FuzzMode>) {
-    let (transaction, account) = with_account(with_outputs(
+/// A rescue spends the Storm Eye without the network, so it cannot authorise `P`.
+fn does_not_move_next_to_a_rescue<P: NetworkAuthorized>(context: &TestContext<FuzzMode>) {
+    let (transaction, guarded) = with_guarded(with_outputs(
         rescue_inputs(&[STORM_EYE_SUPPLY]),
         &[(rescue_script(), STORM_EYE_SUPPLY)],
     ));
 
     let mut scenario = Scenario::new(transaction);
     add_rescue(&mut scenario, &[0]);
-    add_account(&mut scenario, account);
+    add_guarded::<P>(&mut scenario, guarded);
 
-    run_spec(&context, scenario, model::expected_with_account, false);
+    run_spec(context, scenario, model::expected_with::<P>, false);
+}
+
+#[simplex::fuzz]
+fn account_moves_next_to_a_signed_storm_eye(context: TestContext<FuzzMode>) {
+    moves_next_to_a_signed_storm_eye::<AccountProgram>(&context);
+}
+
+#[simplex::fuzz]
+#[ignore = "account.simf accepts any Storm Eye input, and a rescue spends one unsigned"]
+fn account_does_not_move_next_to_a_rescue(context: TestContext<FuzzMode>) {
+    does_not_move_next_to_a_rescue::<AccountProgram>(&context);
+}
+
+#[simplex::fuzz]
+fn treasury_moves_next_to_a_signed_storm_eye(context: TestContext<FuzzMode>) {
+    moves_next_to_a_signed_storm_eye::<TreasuryProgram>(&context);
+}
+
+#[simplex::fuzz]
+#[ignore = "treasury.simf accepts any Storm Eye input, and a rescue spends one unsigned"]
+fn treasury_does_not_move_next_to_a_rescue(context: TestContext<FuzzMode>) {
+    does_not_move_next_to_a_rescue::<TreasuryProgram>(&context);
+}
+
+#[simplex::fuzz]
+fn voucher_network_path_moves_next_to_a_signed_storm_eye(context: TestContext<FuzzMode>) {
+    moves_next_to_a_signed_storm_eye::<VoucherProgram>(&context);
+}
+
+#[simplex::fuzz]
+#[ignore = "voucher.simf's network path accepts any Storm Eye input, and a rescue spends one unsigned"]
+fn voucher_network_path_does_not_move_next_to_a_rescue(context: TestContext<FuzzMode>) {
+    does_not_move_next_to_a_rescue::<VoucherProgram>(&context);
 }
