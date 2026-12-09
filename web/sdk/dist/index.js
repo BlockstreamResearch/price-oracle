@@ -2,12 +2,12 @@ import { schnorr, secp256k1 } from "@noble/curves/secp256k1";
 import { sha256 } from "@noble/hashes/sha256";
 import { bytesToHex, hexToBytes, utf8ToBytes } from "@noble/hashes/utils";
 import { bech32m } from "@scure/base";
+import { HEX_32, assertHex, assertSecureUrl, validateAuthMethod, } from "./checks.js";
 const REQUEST_TAG = "OracleNetworkV1/NetworkUserRequests";
 export const WALLET_REQUEST_SIGNATURE_SCHEME = "bitcoin-signed-message-ecdsa-v1";
 const PRICE_TAG = "OracleNetworkV1/Price";
 const PRICE_VALIDITY_SECONDS = 300n;
 const MAX_STORM_TREE_DEPTH = 17;
-const HEX_32 = /^[0-9a-f]{64}$/i;
 const OUTPOINT = /^[0-9a-f]{64}:[0-9]+$/i;
 const UNSPENDABLE_INTERNAL_KEY = "50929b74c1a04954b78b4b6035e97a5e078a5a0f28ec96d547bfee9ace803ac0";
 const NETWORKS = ["liquidv1", "liquidtestnet", "elementsregtest"];
@@ -16,6 +16,16 @@ const NOT_COORDINATOR = "this node is not the coordinator";
 const DEFAULT_TIMEOUT_MS = 15_000;
 /** The longest delay timers keep; a longer one fires at once. */
 const MAX_TIMER_MS = 2_147_483_647;
+const MAX_REQUESTS_PER_BATCH = 100;
+const POLICY_FIELDS = [
+    "operational_fee_sats",
+    "tick_burn_reserve_sats",
+    "issuance_transaction_fee_sats",
+    "min_fee_utxo_confirmations",
+    "finality_confirmations",
+    "tick_lifetime_blocks",
+    "max_unpriced_request_blocks",
+];
 /** A node answer that is not a success, or no answer at all. */
 export class OracleApiError extends Error {
     code;
@@ -328,6 +338,20 @@ export class PriceOracleClient {
             oracle_verifier_asset_id: info.oracle_verifier_asset_id.toLowerCase(),
         };
     }
+    /**
+     * Read what a batch costs and how long the network holds its results, as
+     * the answering node is configured. Every signer validates a round against
+     * its own fees and Tick lifetime, so the members share those.
+     */
+    async getPolicy() {
+        const policy = await this.#json("/users/policy");
+        for (const field of POLICY_FIELDS) {
+            const value = policy?.[field];
+            if (!Number.isSafeInteger(value) || value < 0)
+                throw new Error(`coordinator policy ${field} must be a non-negative integer`);
+        }
+        return Object.fromEntries(POLICY_FIELDS.map((field) => [field, policy[field]]));
+    }
     async getAccount(publicKey, verification) {
         assertXOnlyPublicKey(publicKey);
         const expected = deriveAccount(verification);
@@ -477,6 +501,29 @@ export class PriceOracleClient {
             throw new OracleApiError("coordinator returned a response that is not JSON", "invalid_response", response.status);
         return body;
     }
+}
+/**
+ * What a batch of `requests` needs in its fee UTXOs and what issuing it
+ * takes. The rest returns to the Account as change, which the network holds
+ * as the burn reserve of what the batch issued.
+ */
+export function estimateRequestFee(policy, requests) {
+    const count = typeof requests === "number" ? requests : requests.requests.length;
+    if (!Number.isInteger(count) || count < 1 || count > MAX_REQUESTS_PER_BATCH)
+        throw new Error(`a batch holds 1 to ${MAX_REQUESTS_PER_BATCH} requests`);
+    // Each value on its own: a negative fee can still give a positive total.
+    for (const value of [
+        policy.operational_fee_sats,
+        policy.tick_burn_reserve_sats,
+        policy.issuance_transaction_fee_sats,
+    ])
+        if (!Number.isSafeInteger(value) || value < 0)
+            throw new Error("fee policy must hold non-negative integers");
+    const charged = policy.operational_fee_sats * count + policy.issuance_transaction_fee_sats;
+    const required = charged + policy.tick_burn_reserve_sats * count;
+    if (!Number.isSafeInteger(required) || required < 0)
+        throw new Error("fee policy must hold non-negative integers");
+    return { required, charged };
 }
 /** Derive an Account and Tick from independently trusted contract leaves and asset IDs. */
 export function deriveAccount(verification) {
@@ -924,9 +971,12 @@ export function createTickSpendPlan(tick, resolution) {
 }
 /** Why a wait ended before the request was final. */
 function stillWaiting(status, timeoutMs) {
-    return new Error(status === undefined
-        ? `user request status was not read within ${timeoutMs} ms`
-        : `user request is still ${status.status} after ${timeoutMs} ms`);
+    if (status === undefined)
+        return new Error(`user request status was not read within ${timeoutMs} ms`);
+    const feed = status.waiting?.reason === "price"
+        ? `, waiting for a rate of feed ${status.waiting.price_feed_id}`
+        : "";
+    return new Error(`user request is still ${status.status} after ${timeoutMs} ms${feed}`);
 }
 /** A failure that asking again, or asking another node, may get past. */
 function isTransient(error) {
@@ -994,15 +1044,6 @@ function sleep(milliseconds, signal) {
         signal?.addEventListener("abort", abort, { once: true });
     });
 }
-function validateAuthMethod(method) {
-    if (method.kind === "scriptPubKey-auth") {
-        assertHex(method.auth_data, "authentication scriptPubKey");
-        return;
-    }
-    if (!HEX_32.test(method.auth_data)) {
-        throw new Error(`${method.kind} auth data must be 32-byte hex`);
-    }
-}
 function assertPrivateKey(privateKey) {
     if (!HEX_32.test(privateKey)) {
         throw new Error("private key must be 32-byte hex");
@@ -1021,12 +1062,6 @@ function assertOutpoint(txid, vout) {
         vout < 0 ||
         vout > 0xffffffff)
         throw new Error("outpoint must be a 32-byte hex txid and an output index");
-}
-function assertSecureUrl(value, name) {
-    const url = new URL(value);
-    const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
-    if (url.protocol !== "https:" && !(url.protocol === "http:" && loopback))
-        throw new Error(`${name} must use HTTPS (HTTP is loopback-only)`);
 }
 function oracleErrorCode(status, message) {
     if (status === 503)
@@ -1052,12 +1087,5 @@ function parseJson(text) {
     }
     catch {
         return undefined;
-    }
-}
-function assertHex(value, name) {
-    if (value.length === 0 ||
-        value.length % 2 !== 0 ||
-        !/^[0-9a-f]+$/i.test(value)) {
-        throw new Error(`${name} must be hex`);
     }
 }
