@@ -36,7 +36,6 @@ use super::{
     issuance::voucher_program,
     message::{BurnExpiredUtxos, ExpiredUtxosBurned, StormEyeUtxo},
     signing::SigningError,
-    user_requests::UserRequestError,
     utxo::{
         StormEyePool, find_contract_utxo, get_explicit_outpoint, get_optional_explicit_outpoint,
         output_from_utxo, require_explicit_utxo, require_preserved_output, witness_utxo,
@@ -82,7 +81,7 @@ pub enum BurningError {
     #[error("UTXO asset or amount is unknown: {0}")]
     Utxo(#[from] simplex::transaction::UtxoError),
     #[error("shared transaction helper failed: {0}")]
-    TransactionHelper(#[from] UserRequestError),
+    TransactionHelper(#[from] super::elements::TransactionHelperError),
 }
 
 pub(crate) struct PreparedBurn {
